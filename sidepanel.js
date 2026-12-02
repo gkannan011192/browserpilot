@@ -8,6 +8,8 @@ const MAX_CONSECUTIVE_FAILURES = 5;
 const MAX_HISTORY_MESSAGES = 20;
 const MAX_HISTORY_CHARS = 4000;
 const MAX_FULL_PAGE_CONTEXTS = 2;
+const PENDING_PROMPT_STORAGE_KEY = 'browserpilotPendingPrompt';
+const MAX_PREFILL_PROMPT_CHARS = 2200;
 
 const TOOLS = [
   {
@@ -844,7 +846,89 @@ function setTabOperating(active, actionText, tabId, options = null) {
   }
 }
 
+let lastAppliedPrefillId = null;
+
+function sanitizePrefillPrompt(raw) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
+  if (!cleaned.trim()) return '';
+  return cleaned.length > MAX_PREFILL_PROMPT_CHARS
+    ? cleaned.slice(0, MAX_PREFILL_PROMPT_CHARS)
+    : cleaned;
+}
+
+function applyPromptPrefill(payload) {
+  if (!payload || typeof payload !== 'object' || !els.promptInput) return false;
+  const requestId = typeof payload.requestId === 'string' && payload.requestId ? payload.requestId : null;
+  if (requestId && requestId === lastAppliedPrefillId) return false;
+
+  const rawText =
+    typeof payload.prompt === 'string' && payload.prompt.trim()
+      ? payload.prompt
+      : typeof payload.selection === 'string' && payload.selection.trim()
+        ? 'Regarding the selected text:\n"' + payload.selection.trim() + '"\n\n'
+        : '';
+  const text = sanitizePrefillPrompt(rawText);
+  if (!text) return false;
+
+  if (requestId) {
+    lastAppliedPrefillId = requestId;
+  }
+  els.promptInput.value = text;
+  if (typeof els.promptInput.focus === 'function') {
+    els.promptInput.focus();
+  }
+  if (typeof els.promptInput.setSelectionRange === 'function') {
+    try {
+      els.promptInput.setSelectionRange(text.length, text.length);
+    } catch {}
+  }
+  return true;
+}
+
+async function clearPendingPromptStorage() {
+  const areas = [ext.storage?.session, ext.storage?.local];
+  for (const area of areas) {
+    if (area?.remove) {
+      try {
+        await area.remove(PENDING_PROMPT_STORAGE_KEY);
+      } catch {}
+    }
+  }
+}
+
+async function consumePendingPrompt() {
+  const areas = [ext.storage?.session, ext.storage?.local];
+  let pending = null;
+  for (const area of areas) {
+    if (!area?.get) continue;
+    try {
+      const res = await area.get(PENDING_PROMPT_STORAGE_KEY);
+      if (res && res[PENDING_PROMPT_STORAGE_KEY]) {
+        pending = res[PENDING_PROMPT_STORAGE_KEY];
+        break;
+      }
+    } catch {}
+  }
+  if (!pending) return;
+  await clearPendingPromptStorage();
+  applyPromptPrefill(pending);
+}
+
+consumePendingPrompt().catch(() => {});
+
 ext.runtime?.onMessage?.addListener((msg, sender) => {
+  if (msg?.type === 'BROWSERPILOT_PREFILL_PROMPT') {
+    if (sender && (sender.id !== ext.runtime?.id || sender.tab)) {
+      return;
+    }
+    applyPromptPrefill(msg);
+    clearPendingPromptStorage().catch(() => {});
+    return;
+  }
+
   if (msg?.type === 'BROWSERPILOT_USER_ABORT' && abortController) {
     if (typeof sender?.tab?.id === 'number') {
       const isKnownTab =

@@ -15,6 +15,7 @@ Built with zero-dependency vanilla HTML, CSS, and JavaScript (no bundler or exte
 ## Features
 
 - **Side Panel Chat & Step Trace:** Run prompts against a pinned browser tab (and any tabs opened or approved during the run) while watching each tool call execute live in the chat log.
+- **Global Shortcut & Right-Click Context Menu:** Open BrowserPilot from any page with `Alt+Shift+B` (`Option+Shift+B` on macOS, customizable in browser extension shortcut settings), right-click any page to **Open BrowserPilot**, or highlight text and choose **Ask BrowserPilot about selection** to open the panel with the sanitized selection prefilled in the prompt composer.
 - **Multi-Tab Workflows with Guardrails:** List normal web tabs in the current window, open background research tabs (up to 8 agent-owned tabs per run), switch between tabs, and close agent-owned tabs—while requiring explicit Human-in-the-Loop (HITL) approval before reading or acting in user-opened tabs or opening cross-origin URLs, and never allowing the agent to close your root or user-opened tabs.
 - **Model-Agnostic Runtime:** Works with Google Gemini, OpenAI, Anthropic Claude, OpenRouter, Ollama, LM Studio, or any custom OpenAI-compatible chat completions endpoint.
 - **DOM Context Indexing & Smart Pruning:** Captures the page URL, title, scroll position, visible text preview (up to 4,500 chars), and up to 120 visible interactive elements tagged with `data-browserpilot-id` (`e1`–`e120`), while redacting password field values. During multi-step runs, older `get_page_context` tool responses are automatically pruned to compact summaries (preserving URL, title, element count, and any `humanVerificationRequired` flag) while keeping the 2 most recent snapshots verbatim across Gemini, Anthropic, and OpenAI-compatible adapters.
@@ -163,7 +164,8 @@ BrowserPilot pauses and asks for your explicit confirmation in the side panel (`
 - **Permissions (`manifest.json`):**
   - `sidePanel` *(Chrome/Chromium only; omitted in Firefox/Safari builds)* — renders BrowserPilot in the Chrome Side Panel.
   - `activeTab`, `tabs`, `scripting` — reads the active tab title/URL, navigates tabs, and injects `content.js` **on demand** into the target webpage only when BrowserPilot runs (no static `<all_urls>` content script runs automatically on every page load).
-  - `storage` — persists per-provider settings and API keys locally in `storage.local`.
+  - `storage` — persists per-provider settings and API keys locally in `storage.local` (and passes pending right-click selection prefills via `storage.session` with `storage.local` fallback).
+  - `contextMenus` — adds the **Ask BrowserPilot about selection** and **Open BrowserPilot** right-click context menu entries (degrades gracefully on browsers without `contextMenus`).
   - Host permissions (`https://*/*`, `http://*/*`) — allows on-demand script injection across HTTP/HTTPS pages and direct API calls from the extension UI to cloud and local (`localhost`, `127.0.0.1`, `[::1]`) LLM endpoints. *(On Firefox MV3, grant "Access your data for all websites" under **Add-ons Manager → BrowserPilot → Permissions**.)*
 - **Privacy:** No backend proxy is used. Prompts, page context extracted during a run (with password input values redacted), and API keys are sent directly from your browser to the LLM provider you configure.
 - **Restricted Pages:** Browsers block extensions from scripting internal browser pages (such as `chrome://*`, `edge://*`, `about:*`, `view-source:*`, extension pages, or browser extension stores).

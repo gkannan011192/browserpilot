@@ -19,8 +19,15 @@ const MAX_TAB_TITLE_LEN = 120;
 const MAX_TAB_URL_LEN = 300;
 const MAX_AGENT_OWNED_TABS = 8;
 
+const CONTEXT_MENU_ASK_SELECTION_ID = 'browserpilot-ask-selection';
+const CONTEXT_MENU_OPEN_ID = 'browserpilot-open';
+const PENDING_PROMPT_STORAGE_KEY = 'browserpilotPendingPrompt';
+const MAX_CONTEXT_SELECTION_CHARS = 2000;
+
 let lastFocusedNormalWindowId = null;
 let companionOpenPromise = null;
+let contextMenuSetupPromise = Promise.resolve();
+let pendingPrefillCounter = 0;
 const mainWorldDiagTabs = new Set();
 
 function mainWorldInstallDiagnostics(reset) {
@@ -345,13 +352,163 @@ function isNavigationPortClosedError(err) {
   );
 }
 
+function sanitizeSelectionText(raw) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= MAX_CONTEXT_SELECTION_CHARS) return cleaned;
+  return cleaned.slice(0, MAX_CONTEXT_SELECTION_CHARS - 3).trimEnd() + '...';
+}
+
+function buildSelectionPrompt(selectionText) {
+  const sanitized = sanitizeSelectionText(selectionText);
+  if (!sanitized) return null;
+  return {
+    selection: sanitized,
+    prompt: `Regarding the selected text:\n"${sanitized}"\n\n`,
+  };
+}
+
+async function storePendingPrompt(payload) {
+  const data = { [PENDING_PROMPT_STORAGE_KEY]: payload };
+  if (ext.storage?.session?.set) {
+    try {
+      await ext.storage.session.set(data);
+      return;
+    } catch {
+      // Fall back to storage.local if storage.session is unavailable or fails
+    }
+  }
+  if (ext.storage?.local?.set) {
+    try {
+      await ext.storage.local.set(data);
+    } catch {
+      // Ignore storage write errors
+    }
+  }
+}
+
+function registerContextMenus() {
+  if (!ext.contextMenus?.create) return Promise.resolve(false);
+  contextMenuSetupPromise = contextMenuSetupPromise
+    .catch(() => {})
+    .then(async () => {
+      if (ext.contextMenus?.removeAll) {
+        try {
+          await Promise.resolve(ext.contextMenus.removeAll());
+        } catch {
+          // Ignore removeAll errors and proceed to create menus
+        }
+      }
+      const items = [
+        {
+          id: CONTEXT_MENU_ASK_SELECTION_ID,
+          title: 'Ask BrowserPilot about selection',
+          contexts: ['selection'],
+        },
+        {
+          id: CONTEXT_MENU_OPEN_ID,
+          title: 'Open BrowserPilot',
+          contexts: ['page'],
+        },
+      ];
+      for (const item of items) {
+        try {
+          await Promise.resolve(ext.contextMenus.create(item));
+        } catch {
+          // Ignore duplicate or unsupported context menu errors
+        }
+      }
+      return true;
+    });
+  return contextMenuSetupPromise;
+}
+
+function openPanelForContextClick(tab) {
+  if (ext.sidePanel?.open) {
+    const openOpts =
+      typeof tab?.windowId === 'number' && tab.windowId >= 0
+        ? { windowId: tab.windowId }
+        : isValidTabId(tab?.id)
+          ? { tabId: tab.id }
+          : null;
+    if (openOpts) {
+      Promise.resolve(ext.sidePanel.open(openOpts)).catch((err) => {
+        console.error('SidePanel open error:', err);
+      });
+      return;
+    }
+  }
+
+  if (ext.sidebarAction?.open) {
+    Promise.resolve(ext.sidebarAction.open()).catch(() => {});
+    return;
+  }
+
+  if (companionOpenPromise) return;
+  companionOpenPromise = (async () => {
+    try {
+      await openOrFocusCompanionWindow();
+    } catch (err) {
+      console.error('Failed to open BrowserPilot companion window:', err);
+    } finally {
+      companionOpenPromise = null;
+    }
+  })();
+}
+
 ext.runtime.onInstalled.addListener(() => {
   if (ext.sidePanel?.setPanelBehavior) {
     ext.sidePanel
       .setPanelBehavior({ openPanelOnActionClick: true })
       .catch((err) => console.error('SidePanel behavior error:', err));
   }
+  registerContextMenus();
 });
+
+if (ext.runtime?.onStartup) {
+  ext.runtime.onStartup.addListener(() => {
+    registerContextMenus();
+  });
+}
+
+if (ext.contextMenus?.onClicked) {
+  ext.contextMenus.onClicked.addListener((info, tab) => {
+    const menuId = info?.menuItemId;
+    if (menuId !== CONTEXT_MENU_ASK_SELECTION_ID && menuId !== CONTEXT_MENU_OPEN_ID) {
+      return;
+    }
+
+    // Must be called synchronously inside the user gesture before any await
+    openPanelForContextClick(tab);
+
+    if (menuId === CONTEXT_MENU_ASK_SELECTION_ID) {
+      const built = buildSelectionPrompt(info?.selectionText);
+      if (!built) return;
+      pendingPrefillCounter += 1;
+      const payload = {
+        requestId: `${Date.now()}-${pendingPrefillCounter}`,
+        prompt: built.prompt,
+        selection: built.selection,
+        createdAt: Date.now(),
+      };
+      storePendingPrompt(payload).catch(() => {});
+      try {
+        Promise.resolve(
+          ext.runtime?.sendMessage?.({
+            type: 'BROWSERPILOT_PREFILL_PROMPT',
+            ...payload,
+          })
+        ).catch(() => {});
+      } catch {
+        // Ignore when side panel is not yet open; it will consume pending storage on load
+      }
+    }
+  });
+}
 
 // Track the most recently focused normal browser window for reliable multi-window tab targeting
 if (ext.windows?.onFocusChanged) {
