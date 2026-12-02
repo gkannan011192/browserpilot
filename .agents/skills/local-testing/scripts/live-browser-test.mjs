@@ -48,6 +48,10 @@ const CAPTURE_ISSUE19_ARG = process.argv.find((a) => a.startsWith('--capture-iss
 const CAPTURE_ISSUE19_DIR = CAPTURE_ISSUE19_ARG
   ? CAPTURE_ISSUE19_ARG.slice('--capture-issue19-dir='.length)
   : '';
+const CAPTURE_ISSUE8_ARG = process.argv.find((a) => a.startsWith('--capture-issue8-dir='));
+const CAPTURE_ISSUE8_DIR = CAPTURE_ISSUE8_ARG
+  ? CAPTURE_ISSUE8_ARG.slice('--capture-issue8-dir='.length)
+  : '';
 const CAPTURE_SCREENSHOTS = process.argv.includes('--screenshots');
 const SCREENSHOT_DIR = path.join(ROOT, 'docs', 'screenshots', 'multi-tab');
 
@@ -189,6 +193,7 @@ function startFixtureServer() {
     overlayUx: {},
     overlayHolds: {},
     overlayArrived: {},
+    blocklist: {},
   };
 
   const HOME_HTML = `<!doctype html>
@@ -604,6 +609,22 @@ function startFixtureServer() {
       state.overlayUx.scroll = JSON.parse(toolMsgs[4].content);
       return finalMsg(
         'OVERLAY_UX_SUCCESS: verified SVG arrow cursor, scan sweep, extraction highlights, scroll cue, and HUD modes.',
+      );
+    }
+
+    if (userPrompt.includes('[BLOCKLIST_TOOLS]')) {
+      const portMatch = userPrompt.match(/port=(\d+)/);
+      const targetPort = portMatch ? portMatch[1] : '80';
+      if (toolMsgs.length === 0) {
+        return toolCall('bl1', 'navigate_tab', { url: `http://localhost:${targetPort}/checkout` });
+      }
+      if (toolMsgs.length === 1) {
+        state.blocklist.navigateResult = JSON.parse(toolMsgs[0].content);
+        return toolCall('bl2', 'open_tab', { url: `http://localhost:${targetPort}/second`, focus: false });
+      }
+      state.blocklist.openResult = JSON.parse(toolMsgs[1].content);
+      return finalMsg(
+        'BLOCKLIST_TOOLS_SUCCESS: navigate_tab and open_tab to blocked host were both rejected by Privacy Fence.',
       );
     }
 
@@ -1822,6 +1843,157 @@ try {
     assert.equal(postRun.hasOverlay, false, 'Operating overlay must be completely removed after run end');
     assert.ok(postRun.scrollY > 0, `Expected page to scroll down, got scrollY=${postRun.scrollY}`);
     assert.equal(postRun.noteValue, 'Verified overlay UX', 'type_text must populate input value');
+  });
+
+  // TEST: Issue #8 — Domain blocklist & privacy fence persistence, run-start refusal, and navigate_tab/open_tab blocking
+  await test('Live Chrome: Issue #8 domain blocklist persistence, run-start refusal, and navigate_tab/open_tab blocking', async () => {
+    const captureIssue8Frame = async (filename) => {
+      if (!CAPTURE_ISSUE8_DIR) return;
+      fs.mkdirSync(CAPTURE_ISSUE8_DIR, { recursive: true });
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, panelSession);
+      fs.writeFileSync(path.join(CAPTURE_ISSUE8_DIR, filename), Buffer.from(shot.data, 'base64'));
+    };
+
+    try {
+      // 1. Configure Blocked Domains in Settings, save, reload panel, and verify persistence
+      await cdp.eval(
+        panelSession,
+        `(() => {
+          const panel = document.getElementById('settings-panel');
+          if (panel.classList.contains('hidden')) document.getElementById('toggle-settings').click();
+          document.getElementById('blocked-domains-input').value = 'mail.google.com\\n*.bank.com\\nlocalhost';
+        })()`,
+      );
+      await new Promise((r) => setTimeout(r, 150));
+      await captureIssue8Frame('frame-01-settings.png');
+
+      await cdp.eval(panelSession, `document.getElementById('save-settings').click()`);
+      await waitFor(
+        () => cdp.eval(panelSession, `document.getElementById('settings-panel').classList.contains('hidden')`),
+        { label: 'settings closed after saving blockedDomains' },
+      );
+
+      const stored = await cdp.eval(
+        panelSession,
+        `new Promise((resolve) => chrome.storage.local.get(['browserpilotConfig'], (r) => resolve(r.browserpilotConfig?.blockedDomains || [])))`,
+      );
+      assert.deepEqual(stored, ['mail.google.com', '*.bank.com', 'localhost'], 'blockedDomains must persist in storage.local');
+
+      await cdp.send('Page.reload', {}, panelSession);
+      await waitFor(
+        () => cdp.eval(panelSession, `document.readyState === 'complete' && !!document.getElementById('blocked-domains-input')`),
+        { label: 'panel reload for blocklist persistence' },
+      );
+      const reloadedVal = await waitFor(
+        () =>
+          cdp.eval(
+            panelSession,
+            `(() => {
+              const v = document.getElementById('blocked-domains-input').value;
+              return v.includes('localhost') ? v : '';
+            })()`,
+          ),
+        { label: 'blockedDomains hydrated after panel reload' },
+      );
+      assert.equal(reloadedVal, 'mail.google.com\n*.bank.com\nlocalhost');
+
+      // 2. Navigate active tab to blocked host (localhost) and verify run-start refusal + zero injection + zero LLM calls
+      const blockedUrl = `http://localhost:${fixture.port}/`;
+      await cdp.send('Page.navigate', { url: blockedUrl }, pageSession);
+      await waitFor(
+        () => cdp.eval(pageSession, `document.readyState === 'complete' && location.hostname === 'localhost'`),
+        { label: 'navigation to blocked localhost fixture' },
+      );
+
+      await waitFor(
+        () => cdp.eval(panelSession, `document.getElementById('active-tab-title').textContent.includes('[Blocked]')`),
+        { label: '[Blocked] indicator in tab banner' },
+      );
+
+      const llmCountBefore = fixture.state.llmRequests.length;
+      await cdp.eval(
+        panelSession,
+        `(() => {
+          document.getElementById('prompt-input').value = '[BLOCKLIST_START] Summarize this blocked page';
+          document.getElementById('composer').requestSubmit();
+        })()`,
+      );
+
+      await waitFor(
+        () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('Blocked by Privacy Fence')`),
+        { timeoutMs: 10000, label: 'Privacy Fence refusal message in chat log' },
+      );
+      await new Promise((r) => setTimeout(r, 150));
+      await captureIssue8Frame('frame-02-run-blocked.png');
+
+      assert.equal(
+        fixture.state.llmRequests.length,
+        llmCountBefore,
+        'Starting a run on a blocked host must make zero LLM requests',
+      );
+      const injectedOnBlocked = await cdp.eval(
+        pageSession,
+        `({ loaded: Boolean(window.__browserpilotLoaded), overlay: Boolean(document.getElementById('browserpilot-overlay-host')) })`,
+      );
+      assert.equal(injectedOnBlocked.loaded, false, 'content.js must never be injected into blocked host');
+      assert.equal(injectedOnBlocked.overlay, false, 'operating overlay must never mount on blocked host');
+
+      // 3. Navigate active tab back to allowed host (127.0.0.1) and verify navigate_tab & open_tab to blocked localhost are rejected
+      await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
+      await waitFor(
+        () => cdp.eval(pageSession, `document.readyState === 'complete' && location.hostname === '127.0.0.1'`),
+        { label: 'navigation back to allowed 127.0.0.1 fixture' },
+      );
+      await waitFor(
+        () => cdp.eval(panelSession, `!document.getElementById('active-tab-title').textContent.includes('[Blocked]')`),
+        { label: '[Blocked] indicator cleared on allowed host' },
+      );
+
+      fixture.state.blocklist = {};
+      await cdp.eval(panelSession, `document.getElementById('clear-chat').click()`);
+      await cdp.eval(
+        panelSession,
+        `(() => {
+          document.getElementById('prompt-input').value = '[BLOCKLIST_TOOLS] port=${fixture.port} Try navigate_tab and open_tab to blocked localhost';
+          document.getElementById('composer').requestSubmit();
+        })()`,
+      );
+
+      await waitFor(
+        () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('BLOCKLIST_TOOLS_SUCCESS')`),
+        { timeoutMs: 12000, label: 'BLOCKLIST_TOOLS_SUCCESS in chat log' },
+      );
+      await new Promise((r) => setTimeout(r, 150));
+      await captureIssue8Frame('frame-03-tools-blocked.png');
+
+      assert.equal(fixture.state.blocklist.navigateResult?.ok, false, 'navigate_tab to blocked host must fail');
+      assert.equal(fixture.state.blocklist.navigateResult?.blocked, true, 'navigate_tab must return blocked: true');
+      assert.match(fixture.state.blocklist.navigateResult?.error || '', /Privacy Fence/i);
+
+      assert.equal(fixture.state.blocklist.openResult?.ok, false, 'open_tab to blocked host must fail');
+      assert.equal(fixture.state.blocklist.openResult?.blocked, true, 'open_tab must return blocked: true');
+      assert.match(fixture.state.blocklist.openResult?.error || '', /Privacy Fence/i);
+
+      const currentHost = await cdp.eval(pageSession, `location.hostname`);
+      assert.equal(currentHost, '127.0.0.1', 'Page must stay on allowed 127.0.0.1 after blocked navigate_tab');
+      const { targetInfos } = await cdp.send('Target.getTargets');
+      assert.equal(
+        targetInfos.some((t) => t.type === 'page' && t.url.includes('localhost')),
+        false,
+        'No localhost tab should have been opened by blocked open_tab',
+      );
+    } finally {
+      // Clear blockedDomains so subsequent tests run cleanly
+      await cdp.eval(
+        panelSession,
+        `(() => {
+          const panel = document.getElementById('settings-panel');
+          if (panel.classList.contains('hidden')) document.getElementById('toggle-settings').click();
+          document.getElementById('blocked-domains-input').value = '';
+          document.getElementById('save-settings').click();
+        })()`,
+      ).catch(() => {});
+    }
   });
 
   // TEST 11: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect

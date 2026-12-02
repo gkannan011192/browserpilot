@@ -73,6 +73,10 @@ body {
   font-size: 12px;
   color: var(--muted);
 }
+.tab-banner.blocked {
+  background: rgba(220, 38, 38, 0.08);
+  color: var(--danger);
+}
 .tab-title {
   flex: 1;
   min-width: 0;
@@ -100,6 +104,8 @@ body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  overflow-y: auto;
+  max-height: 70vh;
 }
 
 .settings-section {
@@ -164,6 +170,17 @@ body {
 
 .hidden { display: none !important; }
 .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.field-hint {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+#blocked-domains-input {
+  font-family: ui-monospace, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  min-height: 58px;
+}
 .field input, .field select, textarea {
   padding: 8px 10px;
   border: 1px solid var(--border);

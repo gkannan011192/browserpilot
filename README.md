@@ -21,6 +21,7 @@ Built with zero-dependency vanilla HTML, CSS, and JavaScript (no bundler or exte
 - **Live Token Usage Meter:** Accumulates prompt, completion, and total token counts per run across Gemini (`usageMetadata`), Anthropic (`usage`), and OpenAI-compatible (`usage`) responses and displays a compact live badge in the side panel tab bar (hiding cleanly when a provider omits usage metadata and resetting on new runs or Clear).
 - **Opt-In Developer Diagnostics (DevTools-Lite):** Disabled by default and scoped to localhost (`localhost`, `127.0.0.1`, `[::1]`) by default when enabled in Settings. Captures `window` runtime errors, resource load errors, unhandled promise rejections (bounded 25-entry ring buffer), and failed HTTP (`>= 400`) resource timings via `get_page_diagnostics` while redacting sensitive URL query parameters and auth tokens.
 - **In-Page Operating Overlay:** Renders an isolated Shadow DOM overlay featuring an angled SVG arrow cursor with Figma-style pill captions, click-dip and expanding ripple micro-interactions, typing glow pulses, viewport-safe label placement, a teal scanline sweep for `get_page_context`, matched-element highlights and count badge for `extract_data`, directional scroll cues, and a color-coded bottom HUD (`acting` blue, `reading` teal, `hitl` amber) with an animated status pulse, `prefers-reduced-motion` support, and an immediate **Stop** button (cleaning up automatically across all pinned tabs when the run ends or the panel closes).
+- **Domain Blocklist & Privacy Fence:** Configure **Blocked Domains** in Settings (one pattern per line, supporting exact domains like `mail.google.com` and wildcards like `*.bank.com`, persisted in `storage.local`). BrowserPilot refuses to start runs on blocked tabs, excludes blocked tabs from `list_tabs`, rejects `switch_tab`/`navigate_tab`/`open_tab` targeting blocked origins, and never injects `content.js` into blocked origins.
 - **Human-in-the-Loop CAPTCHA Handling:** Automatically detects visible CAPTCHA/human-verification gates (or attempts to interact with CAPTCHA controls), pauses the agent without trying to solve or bypass them, and lets you complete the check manually before clicking **Resume**.
 - **Step-Limit Pause & Continue:** Pauses automatically every 25 steps with a banner offering **Continue (+25 steps)** (seamlessly extending the step budget without losing conversation or tool context) or **Stop** (ending cleanly with a stop notice).
 - **Framework-Friendly Interactions:** Uses native property setters (`setNativeValue`) and dispatches pointer, mouse, `input`, `change`, and keyboard events so modern web apps (e.g., React/Vue) register updates.
@@ -83,8 +84,9 @@ node scripts/build.mjs chrome firefox
 
 1. Click **Settings** in the BrowserPilot header.
 2. Choose a **Provider**, customize the **Model ID** (and **Endpoint URL** if using a local/custom provider), and paste your **API Key** if required.
-3. *(Optional)* Enable **Developer Diagnostics** to let the agent inspect runtime errors and failed network resources via `get_page_diagnostics` (restricted to `localhost`, `127.0.0.1`, and `[::1]` by default unless you uncheck **Localhost only**).
-4. Click **Save Settings**.
+3. *(Optional)* Add sensitive hosts to **Blocked Domains** (one per line, e.g., `mail.google.com` or `*.bank.com`) to prevent BrowserPilot from reading, injecting into, or navigating to those domains.
+4. *(Optional)* Enable **Developer Diagnostics** to let the agent inspect runtime errors and failed network resources via `get_page_diagnostics` (restricted to `localhost`, `127.0.0.1`, and `[::1]` by default unless you uncheck **Localhost only**).
+5. Click **Save Settings**.
 
 ### Using Local Models (Ollama / LM Studio)
 

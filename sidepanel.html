@@ -74,6 +74,20 @@
           />
         </label>
         <div class="settings-section">
+          <div class="settings-section-title">Privacy Fence</div>
+          <label class="field">
+            <span>Blocked Domains (one per line)</span>
+            <textarea
+              id="blocked-domains-input"
+              rows="3"
+              placeholder="mail.google.com&#10;*.bank.com"
+              autocomplete="off"
+              spellcheck="false"
+            ></textarea>
+            <span class="field-hint">Blocks reading, script injection, and navigation on matching domains (exact or *.wildcard).</span>
+          </label>
+        </div>
+        <div class="settings-section">
           <div class="settings-section-title">Developer Diagnostics</div>
           <label class="toggle-field">
             <input id="diagnostics-enabled-input" type="checkbox" />

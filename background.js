@@ -249,6 +249,130 @@ function isLocalhostHostname(hostname) {
   return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.localhost');
 }
 
+const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+const IPV6_HOST_RE = /^[0-9a-f:]+$/i;
+
+function normalizeDomainPattern(rawEntry) {
+  if (typeof rawEntry !== 'string') return '';
+  let entry = rawEntry.trim().toLowerCase();
+  if (!entry || entry.startsWith('#')) return '';
+
+  entry = entry.replace(/^https?:\/\//i, '');
+  entry = entry.split(/[/?#]/)[0];
+
+  const isWildcard = entry.startsWith('*.');
+  if (isWildcard) {
+    entry = entry.slice(2);
+  }
+
+  if (entry.startsWith('[')) {
+    const closeIdx = entry.indexOf(']');
+    if (closeIdx === -1) return '';
+    entry = entry.slice(1, closeIdx);
+  } else {
+    entry = entry.replace(/:\d+$/, '');
+  }
+
+  entry = entry.replace(/\.+$/, '');
+  if (!entry || entry.includes('*') || /\s/.test(entry)) return '';
+
+  if (entry.includes(':')) {
+    if (isWildcard || !IPV6_HOST_RE.test(entry)) return '';
+    return entry;
+  }
+
+  const labels = entry.split('.');
+  if (labels.some((label) => !label || !DOMAIN_LABEL_RE.test(label))) {
+    return '';
+  }
+
+  return isWildcard ? '*.' + entry : entry;
+}
+
+function parseBlockedDomains(input) {
+  const rawList = Array.isArray(input)
+    ? input
+    : typeof input === 'string'
+      ? input.split(/\r?\n/)
+      : [];
+  const seen = new Set();
+  const patterns = [];
+  for (const item of rawList) {
+    const normalized = normalizeDomainPattern(item);
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      patterns.push(normalized);
+    }
+  }
+  return patterns;
+}
+
+function findMatchingBlockedDomain(url, blockedDomains) {
+  if (!url || typeof url !== 'string') return null;
+  const patterns = parseBlockedDomains(blockedDomains);
+  if (!patterns.length) return null;
+
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!hostname) return null;
+
+  for (const pattern of patterns) {
+    if (pattern.startsWith('*.')) {
+      const base = pattern.slice(2);
+      if (hostname === base || hostname.endsWith('.' + base)) {
+        return { hostname, pattern };
+      }
+    } else if (hostname === pattern) {
+      return { hostname, pattern };
+    }
+  }
+  return null;
+}
+
+function isUrlBlocked(url, blockedDomains) {
+  return Boolean(findMatchingBlockedDomain(url, blockedDomains));
+}
+
+function formatBlockedDomainError(url, blockedDomains) {
+  const match = findMatchingBlockedDomain(url, blockedDomains);
+  if (match) {
+    return (
+      'Blocked by Privacy Fence: "' +
+      match.hostname +
+      '" matches blocked domain "' +
+      match.pattern +
+      '". Remove it from Blocked Domains in Settings to allow BrowserPilot on this site.'
+    );
+  }
+  return 'Blocked by Privacy Fence: this domain is in your Blocked Domains list in Settings.';
+}
+
+async function loadStoredBlockedDomains() {
+  if (!ext.storage?.local?.get) return [];
+  try {
+    const res = await ext.storage.local.get(['browserpilotConfig']);
+    return parseBlockedDomains(res?.browserpilotConfig?.blockedDomains);
+  } catch {
+    return [];
+  }
+}
+
+async function getEffectiveBlockedDomains(extraBlockedDomains) {
+  const stored = await loadStoredBlockedDomains();
+  const extra = parseBlockedDomains(extraBlockedDomains);
+  if (!extra.length) return stored;
+  if (!stored.length) return extra;
+  return parseBlockedDomains([...stored, ...extra]);
+}
+
 function checkDiagnosticsAllowed(tabUrl, diagnosticsConfig) {
   if (!diagnosticsConfig || diagnosticsConfig.enabled !== true) {
     return {
@@ -316,7 +440,9 @@ function normalizeRunContext(runContext, fallbackTabId) {
       }
     : { enabled: false, localhostOnly: true };
 
-  return { rootTabId, targetTabId, ownedTabIds, allowedTabIds, diagnostics };
+  const blockedDomains = parseBlockedDomains(ctx.blockedDomains);
+
+  return { rootTabId, targetTabId, ownedTabIds, allowedTabIds, diagnostics, blockedDomains };
 }
 
 function isTabClosedError(err) {
@@ -497,11 +623,27 @@ async function resolveTargetTab(tabId) {
   return { tab, error: null };
 }
 
-async function ensureContentScript(tabId, tabUrl = '') {
+async function ensureContentScript(tabId, tabUrl = '', blockedDomains = null) {
   if (tabUrl && isRestrictedBrowserPage(tabUrl)) {
     throw new Error(
       'Unable to access restricted browser pages (such as chrome://, edge://, about:, or extension pages).'
     );
+  }
+
+  let effectiveUrl = tabUrl;
+  if (!effectiveUrl && isValidTabId(tabId) && ext.tabs?.get) {
+    try {
+      const t = await ext.tabs.get(tabId);
+      effectiveUrl = t?.url || t?.pendingUrl || '';
+    } catch {
+      // Ignore lookup errors
+    }
+  }
+  const effectiveBlocked = Array.isArray(blockedDomains)
+    ? parseBlockedDomains(blockedDomains)
+    : await loadStoredBlockedDomains();
+  if (effectiveUrl && isUrlBlocked(effectiveUrl, effectiveBlocked)) {
+    throw new Error(formatBlockedDomainError(effectiveUrl, effectiveBlocked));
   }
 
   try {
@@ -725,6 +867,7 @@ async function handleListTabs(runCtx) {
   }
 
   const rootTab = rootResult.tab;
+  const blockedDomains = await getEffectiveBlockedDomains(runCtx.blockedDomains);
   const queryFilter =
     rootTab.windowId != null ? { windowId: rootTab.windowId } : { currentWindow: true };
   const rawTabs = await ext.tabs.query(queryFilter);
@@ -736,6 +879,7 @@ async function handleListTabs(runCtx) {
       if (!t || !isValidTabId(t.id)) continue;
       const url = t.url || t.pendingUrl || '';
       if (!isNormalWebUrl(url)) continue;
+      if (isUrlBlocked(url, blockedDomains)) continue;
       tabs.push({
         tabId: t.id,
         title: truncateText(t.title || '', MAX_TAB_TITLE_LEN),
@@ -793,6 +937,15 @@ async function handleOpenTab(args, runCtx) {
     return { ok: false, error: resolved.error };
   }
 
+  const blockedDomains = await getEffectiveBlockedDomains(runCtx.blockedDomains);
+  if (isUrlBlocked(resolved.url, blockedDomains)) {
+    return {
+      ok: false,
+      blocked: true,
+      error: formatBlockedDomainError(resolved.url, blockedDomains),
+    };
+  }
+
   const createProps = {
     url: resolved.url,
     active: args?.focus === true,
@@ -831,10 +984,19 @@ async function handleOpenTab(args, runCtx) {
     };
   }
 
+  const finalUrl = finalTab.url || finalTab.pendingUrl || resolved.url;
+  if (isUrlBlocked(finalUrl, blockedDomains)) {
+    return {
+      ok: false,
+      blocked: true,
+      error: formatBlockedDomainError(finalUrl, blockedDomains),
+    };
+  }
+
   return {
     ok: true,
     tabId: finalTab.id,
-    url: finalTab.url || finalTab.pendingUrl || resolved.url,
+    url: finalUrl,
     title: finalTab.title || '',
     ...(loadOutcome.timedOut ? { loadTimedOut: true } : {}),
   };
@@ -881,6 +1043,15 @@ async function handleSwitchTab(args, runCtx) {
   const targetUrl = targetTab.url || targetTab.pendingUrl || '';
   if (!isNormalWebUrl(targetUrl)) {
     return { ok: false, error: 'Cannot switch to a restricted or non-web browser page.' };
+  }
+
+  const blockedDomains = await getEffectiveBlockedDomains(runCtx.blockedDomains);
+  if (isUrlBlocked(targetUrl, blockedDomains)) {
+    return {
+      ok: false,
+      blocked: true,
+      error: formatBlockedDomainError(targetUrl, blockedDomains),
+    };
   }
 
   if (args?.focus === true) {
@@ -1036,7 +1207,16 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const active = Boolean(message.active);
         const tabUrl = tab.url || tab.pendingUrl || '';
         if (active) {
-          await ensureContentScript(tab.id, tabUrl);
+          const blockedDomains = await getEffectiveBlockedDomains(message.blockedDomains);
+          if (isUrlBlocked(tabUrl, blockedDomains)) {
+            sendResponse({
+              ok: false,
+              blocked: true,
+              error: formatBlockedDomainError(tabUrl, blockedDomains),
+            });
+            return;
+          }
+          await ensureContentScript(tab.id, tabUrl, blockedDomains);
         } else {
           teardownMainWorldDiagnosticsQuietly(tab.id);
         }
@@ -1117,11 +1297,22 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         const tabUrl = tab.url || tab.pendingUrl || '';
+        const runCtx = normalizeRunContext(message.runContext, message.tabId);
+        const blockedDomains = await getEffectiveBlockedDomains(runCtx.blockedDomains);
 
         if (toolName === 'navigate_tab') {
           const resolved = resolveNavigationUrl(args?.url, tabUrl);
           if (!resolved.ok) {
             sendResponse({ ok: false, error: resolved.error });
+            return;
+          }
+
+          if (isUrlBlocked(resolved.url, blockedDomains)) {
+            sendResponse({
+              ok: false,
+              blocked: true,
+              error: formatBlockedDomainError(resolved.url, blockedDomains),
+            });
             return;
           }
 
@@ -1143,9 +1334,17 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
 
+        if (isUrlBlocked(tabUrl, blockedDomains)) {
+          sendResponse({
+            ok: false,
+            blocked: true,
+            error: formatBlockedDomainError(tabUrl, blockedDomains),
+          });
+          return;
+        }
+
         let toolArgs = args;
         if (toolName === 'get_page_diagnostics') {
-          const runCtx = normalizeRunContext(message.runContext, message.tabId);
           const diagCheck = checkDiagnosticsAllowed(tabUrl, runCtx.diagnostics);
           if (!diagCheck.allowed) {
             sendResponse({ ok: false, error: diagCheck.error });
@@ -1161,7 +1360,7 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
           toolArgs = { ...args, _mainWorldDiagnostics: mainWorldDiagnostics };
         }
 
-        await ensureContentScript(tab.id, tabUrl);
+        await ensureContentScript(tab.id, tabUrl, blockedDomains);
 
         const mayTriggerNavigation =
           toolName === 'click_element' ||
