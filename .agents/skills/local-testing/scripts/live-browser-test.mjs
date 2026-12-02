@@ -48,6 +48,10 @@ const CAPTURE_ISSUE19_ARG = process.argv.find((a) => a.startsWith('--capture-iss
 const CAPTURE_ISSUE19_DIR = CAPTURE_ISSUE19_ARG
   ? CAPTURE_ISSUE19_ARG.slice('--capture-issue19-dir='.length)
   : '';
+const CAPTURE_ISSUE6_ARG = process.argv.find((a) => a.startsWith('--capture-issue6-dir='));
+const CAPTURE_ISSUE6_DIR = CAPTURE_ISSUE6_ARG
+  ? CAPTURE_ISSUE6_ARG.slice('--capture-issue6-dir='.length)
+  : '';
 const CAPTURE_SCREENSHOTS = process.argv.includes('--screenshots');
 const SCREENSHOT_DIR = path.join(ROOT, 'docs', 'screenshots', 'multi-tab');
 
@@ -189,6 +193,9 @@ function startFixtureServer() {
     overlayUx: {},
     overlayHolds: {},
     overlayArrived: {},
+    domHistory: {},
+    domHistoryHolds: {},
+    domHistoryArrived: {},
   };
 
   const HOME_HTML = `<!doctype html>
@@ -339,6 +346,115 @@ function startFixtureServer() {
     document.getElementById('overlay-apply-btn').addEventListener('click', () => {
       document.getElementById('overlay-status').textContent = 'Saved: ' + document.getElementById('overlay-note-input').value;
     });
+  </script>
+</body>
+</html>`;
+
+  const DOM_HISTORY_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>DOM &amp; History Tools Fixture</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; margin: 0; padding: 32px; background: #f8fafc; color: #0f172a; }
+    .container { max-width: 820px; margin: 0 auto; }
+    h1 { margin: 0 0 6px; font-size: 24px; }
+    .subtitle { margin: 0 0 24px; color: #475569; font-size: 14px; }
+    .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+    .card { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 18px; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05); }
+    .card h2 { margin: 0 0 10px; font-size: 15px; color: #1e293b; }
+    button { padding: 8px 14px; border-radius: 8px; border: 1px solid #cbd5e1; background: #2563eb; color: #ffffff; font-weight: 600; cursor: pointer; }
+    #hover-dropdown { display: none; margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: #eff6ff; border: 1px solid #bfdbfe; color: #1d4ed8; font-size: 13px; font-weight: 600; }
+    .status { margin-top: 12px; font-size: 13px; color: #334155; padding: 8px 10px; border-radius: 8px; background: #f1f5f9; }
+    .status.done { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; font-weight: 600; }
+    #async-spinner { display: none; margin-top: 12px; font-size: 13px; color: #0d9488; font-weight: 600; }
+    #async-result { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: #ecfdf5; border: 1px solid #6ee7b7; color: #065f46; font-size: 13px; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>DOM &amp; History Tools Playground</h1>
+    <p class="subtitle">Testing hover_element, press_key, wait_for_selector, go_back, go_forward, and reload_tab.</p>
+    <div class="grid">
+      <div class="card">
+        <h2>1. Hover Menu</h2>
+        <button id="hover-menu-btn" type="button">Hover For Menu</button>
+        <div id="hover-dropdown">Hover Menu Active</div>
+        <div id="hover-events" class="status">Events: none</div>
+      </div>
+      <div class="card">
+        <h2>2. Keyboard Shortcut</h2>
+        <button id="shortcut-btn" type="button">Shortcut Target</button>
+        <div id="shortcut-status" class="status">Waiting for Ctrl+K</div>
+      </div>
+      <div class="card">
+        <h2>3. Smart Async Wait</h2>
+        <button id="load-async-btn" type="button">Load Async Data</button>
+        <div id="async-spinner">Loading async payload...</div>
+        <div id="async-container"></div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const hoverEvents = [];
+    const hoverBtn = document.getElementById('hover-menu-btn');
+    for (const evtName of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'mousemove']) {
+      hoverBtn.addEventListener(evtName, () => {
+        if (!hoverEvents.includes(evtName)) hoverEvents.push(evtName);
+        document.getElementById('hover-dropdown').style.display = 'block';
+        const el = document.getElementById('hover-events');
+        el.textContent = 'Events: ' + hoverEvents.join(', ');
+        el.classList.add('done');
+      });
+    }
+    const shortcutBtn = document.getElementById('shortcut-btn');
+    shortcutBtn.addEventListener('keydown', (e) => {
+      if (e.ctrlKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        const el = document.getElementById('shortcut-status');
+        el.textContent = 'Shortcut Ctrl+K activated';
+        el.classList.add('done');
+      }
+    });
+    document.getElementById('load-async-btn').addEventListener('click', () => {
+      const spinner = document.getElementById('async-spinner');
+      const container = document.getElementById('async-container');
+      container.innerHTML = '';
+      spinner.style.display = 'block';
+      setTimeout(() => {
+        spinner.style.display = 'none';
+        const res = document.createElement('div');
+        res.id = 'async-result';
+        res.textContent = 'Async payload loaded';
+        container.appendChild(res);
+      }, 260);
+    });
+  </script>
+</body>
+</html>`;
+
+  const DOM_HISTORY_NEXT_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>DOM &amp; History Next Page</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; margin: 0; padding: 48px 32px; background: #f8fafc; color: #0f172a; }
+    .card { max-width: 640px; margin: 0 auto; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 24px; }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    p { margin: 0 0 12px; color: #475569; }
+    .badge { display: inline-block; padding: 6px 12px; border-radius: 999px; background: #eff6ff; color: #1d4ed8; font-weight: 600; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>History Destination Page</h1>
+    <p>Verifying cross-browser go_back, go_forward, and reload_tab navigation.</p>
+    <div id="next-page-token" class="badge">Loaded</div>
+  </div>
+  <script>
+    window.__nextPageBootToken = 'boot-' + Math.random().toString(36).slice(2, 10);
+    document.getElementById('next-page-token').textContent = 'Page token: ' + window.__nextPageBootToken;
   </script>
 </body>
 </html>`;
@@ -607,6 +723,65 @@ function startFixtureServer() {
       );
     }
 
+    // Scenario O: Keyboard, hover, history & smart wait DOM tools (Issue #6)
+    if (userPrompt.includes('[DOM_HISTORY_TOOLS]')) {
+      if (toolMsgs.length === 0) {
+        return toolCall('dh1', 'get_page_context', { includeText: true });
+      }
+      if (toolMsgs.length === 1) {
+        state.domHistory.context = JSON.parse(toolMsgs[0].content);
+        const hoverBtn = state.domHistory.context.elements.find((e) => e.text === 'Hover For Menu');
+        return toolCall('dh2', 'hover_element', { agentId: hoverBtn.id });
+      }
+      if (toolMsgs.length === 2) {
+        state.domHistory.hover = JSON.parse(toolMsgs[1].content);
+        const shortcutBtn = state.domHistory.context.elements.find((e) => e.text === 'Shortcut Target');
+        return toolCall('dh3', 'press_key', { key: 'k', modifiers: ['ctrl'], agentId: shortcutBtn.id });
+      }
+      if (toolMsgs.length === 3) {
+        state.domHistory.pressKey = JSON.parse(toolMsgs[2].content);
+        const asyncBtn = state.domHistory.context.elements.find((e) => e.text === 'Load Async Data');
+        return toolCall('dh4', 'click_element', { agentId: asyncBtn.id });
+      }
+      if (toolMsgs.length === 4) {
+        state.domHistory.clickAsync = JSON.parse(toolMsgs[3].content);
+        return toolCall('dh5', 'wait_for_selector', {
+          selector: '#async-result',
+          text: 'Async payload loaded',
+          state: 'visible',
+          timeoutMs: 4000,
+        });
+      }
+      if (toolMsgs.length === 5) {
+        state.domHistory.waitVisible = JSON.parse(toolMsgs[4].content);
+        return toolCall('dh6', 'wait_for_selector', {
+          selector: '#async-spinner',
+          state: 'hidden',
+          timeoutMs: 4000,
+        });
+      }
+      if (toolMsgs.length === 6) {
+        state.domHistory.waitHidden = JSON.parse(toolMsgs[5].content);
+        return toolCall('dh7', 'navigate_tab', { url: '/dom-history-next' });
+      }
+      if (toolMsgs.length === 7) {
+        state.domHistory.navNext = JSON.parse(toolMsgs[6].content);
+        return toolCall('dh8', 'go_back', {});
+      }
+      if (toolMsgs.length === 8) {
+        state.domHistory.goBack = JSON.parse(toolMsgs[7].content);
+        return toolCall('dh9', 'go_forward', {});
+      }
+      if (toolMsgs.length === 9) {
+        state.domHistory.goForward = JSON.parse(toolMsgs[8].content);
+        return toolCall('dh10', 'reload_tab', {});
+      }
+      state.domHistory.reloadTab = JSON.parse(toolMsgs[9].content);
+      return finalMsg(
+        'DOM_HISTORY_SUCCESS: verified hover_element, press_key, wait_for_selector, go_back, go_forward, and reload_tab.',
+      );
+    }
+
     return finalMsg('OK');
   }
 
@@ -643,6 +818,10 @@ function startFixtureServer() {
         if (userPrompt.includes('[OVERLAY_UX]') && state.overlayHolds[toolMsgs.length]) {
           state.overlayArrived[toolMsgs.length]?.();
           await state.overlayHolds[toolMsgs.length];
+        }
+        if (userPrompt.includes('[DOM_HISTORY_TOOLS]') && state.domHistoryHolds[toolMsgs.length]) {
+          state.domHistoryArrived[toolMsgs.length]?.();
+          await state.domHistoryHolds[toolMsgs.length];
         }
         if (state.slowToolDelayMs > 0) {
           await new Promise((r) => setTimeout(r, state.slowToolDelayMs));
@@ -687,6 +866,18 @@ function startFixtureServer() {
     if (req.url === '/overlay-fixture') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(OVERLAY_HTML);
+      return;
+    }
+
+    if (req.url === '/dom-history-fixture') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(DOM_HISTORY_HTML);
+      return;
+    }
+
+    if (req.url === '/dom-history-next') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(DOM_HISTORY_NEXT_HTML);
       return;
     }
 
@@ -1824,7 +2015,125 @@ try {
     assert.equal(postRun.noteValue, 'Verified overlay UX', 'type_text must populate input value');
   });
 
-  // TEST 11: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect
+  // TEST 11: Keyboard, hover, history & smart wait DOM tools (Issue #6)
+  await test('Live Chrome: Issue #6 hover_element, press_key, wait_for_selector, go_back, go_forward & reload_tab', async () => {
+    await cdp.send('Page.navigate', { url: fixture.baseUrl + '/dom-history-fixture' }, pageSession);
+    await waitFor(
+      () => cdp.eval(pageSession, `document.readyState === 'complete' && document.title === 'DOM & History Tools Fixture'`),
+      { label: '/dom-history-fixture load' },
+    );
+    // Simulate a normal user click on the page so Chromium's history-manipulation intervention
+    // does not mark this fixture entry as skippable when navigating via chrome.tabs.update.
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 12, y: 12, button: 'left', clickCount: 1 }, pageSession);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 12, y: 12, button: 'left', clickCount: 1 }, pageSession);
+
+    const captureIssue6Frame = async (sessionId, filename) => {
+      if (!CAPTURE_ISSUE6_DIR) return;
+      fs.mkdirSync(CAPTURE_ISSUE6_DIR, { recursive: true });
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
+      fs.writeFileSync(path.join(CAPTURE_ISSUE6_DIR, filename), Buffer.from(data, 'base64'));
+    };
+
+    // Always hold at turn 9 (after go_forward, before reload_tab) to record the pre-reload page boot token
+    const holdTurns = CAPTURE_ISSUE6_DIR ? [2, 3, 5, 7, 8, 9] : [9];
+    const releaseFns = {};
+    const arrivedPromises = {};
+    for (const turn of holdTurns) {
+      arrivedPromises[turn] = new Promise((resolve) => {
+        fixture.state.domHistoryArrived[turn] = resolve;
+      });
+      fixture.state.domHistoryHolds[turn] = new Promise((resolve) => {
+        releaseFns[turn] = resolve;
+      });
+    }
+
+    await cdp.eval(panelSession, `document.getElementById('clear-chat').click()`);
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[DOM_HISTORY_TOOLS] Test hover, Ctrl+K shortcut, smart wait, and browser history navigation';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+
+    let tokenBeforeReload = '';
+    try {
+      if (CAPTURE_ISSUE6_DIR) {
+        const frameMap = [
+          [2, 'frame-01-hover.png'],
+          [3, 'frame-02-key.png'],
+          [5, 'frame-03-wait.png'],
+          [7, 'frame-04-next.png'],
+          [8, 'frame-05-back.png'],
+        ];
+        for (const [turn, fname] of frameMap) {
+          await arrivedPromises[turn];
+          await new Promise((r) => setTimeout(r, 120));
+          await captureIssue6Frame(pageSession, fname);
+          releaseFns[turn]?.();
+        }
+      }
+
+      // Turn 9: after go_forward landed on /dom-history-next, before reload_tab executes
+      await arrivedPromises[9];
+      tokenBeforeReload = await cdp.eval(pageSession, `window.__nextPageBootToken || ''`);
+      assert.ok(tokenBeforeReload.startsWith('boot-'), `Expected pre-reload boot token, got ${tokenBeforeReload}`);
+      if (CAPTURE_ISSUE6_DIR) {
+        await new Promise((r) => setTimeout(r, 120));
+        await captureIssue6Frame(pageSession, 'frame-06-forward.png');
+      }
+      releaseFns[9]?.();
+    } finally {
+      for (const turn of Object.keys(releaseFns)) releaseFns[turn]?.();
+      fixture.state.domHistoryHolds = {};
+      fixture.state.domHistoryArrived = {};
+    }
+
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('DOM_HISTORY_SUCCESS')`),
+      { timeoutMs: 20000, label: 'DOM_HISTORY_SUCCESS in chat log' },
+    );
+
+    if (CAPTURE_ISSUE6_DIR) {
+      await new Promise((r) => setTimeout(r, 120));
+      await captureIssue6Frame(pageSession, 'frame-07-reloaded.png');
+      await cdp.eval(panelSession, `(() => { const el = document.getElementById('chat-log'); el.scrollTop = el.scrollHeight; })()`);
+      await new Promise((r) => setTimeout(r, 100));
+      await captureIssue6Frame(panelSession, 'frame-08-panel.png');
+    }
+
+    const dh = fixture.state.domHistory;
+    assert.equal(dh.hover?.ok, true, `hover_element failed: ${JSON.stringify(dh.hover)}`);
+    assert.equal(dh.pressKey?.ok, true, `press_key failed: ${JSON.stringify(dh.pressKey)}`);
+    assert.equal(dh.pressKey?.key, 'k');
+    assert.deepEqual(dh.pressKey?.modifiers, ['ctrl']);
+    assert.equal(dh.waitVisible?.ok, true, `wait_for_selector visible failed: ${JSON.stringify(dh.waitVisible)}`);
+    assert.equal(dh.waitVisible?.matched, true);
+    assert.equal(dh.waitHidden?.ok, true, `wait_for_selector hidden failed: ${JSON.stringify(dh.waitHidden)}`);
+    assert.equal(dh.waitHidden?.matched, true);
+    assert.equal(dh.navNext?.ok, true, `navigate_tab(/dom-history-next) failed: ${JSON.stringify(dh.navNext)}`);
+    assert.equal(dh.goBack?.ok, true, `go_back failed: ${JSON.stringify(dh.goBack)}`);
+    assert.equal(dh.goBack?.url, fixture.baseUrl + '/dom-history-fixture', 'go_back must return to /dom-history-fixture');
+    assert.equal(dh.goForward?.ok, true, `go_forward failed: ${JSON.stringify(dh.goForward)}`);
+    assert.equal(dh.goForward?.url, fixture.baseUrl + '/dom-history-next', 'go_forward must return to /dom-history-next');
+    assert.equal(dh.reloadTab?.ok, true, `reload_tab failed: ${JSON.stringify(dh.reloadTab)}`);
+    assert.equal(dh.reloadTab?.url, fixture.baseUrl + '/dom-history-next', 'reload_tab must keep /dom-history-next');
+
+    const postReload = await cdp.eval(
+      pageSession,
+      `({
+        url: location.href,
+        token: window.__nextPageBootToken || '',
+        hasOverlay: !!document.getElementById('browserpilot-overlay-host'),
+      })`,
+    );
+    assert.equal(postReload.url, fixture.baseUrl + '/dom-history-next');
+    assert.ok(postReload.token.startsWith('boot-'), `Expected post-reload boot token, got ${postReload.token}`);
+    assert.notEqual(postReload.token, tokenBeforeReload, 'reload_tab must reload the page with a fresh boot token');
+    assert.equal(postReload.hasOverlay, false, 'Operating overlay must be cleaned up after run end');
+  });
+
+  // TEST 12: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect
   await test('Live Chrome: closing panel mid-run clears overlays on ALL pinned tabs via BROWSERPILOT_PIN_TABS', async () => {
     await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
     await waitFor(

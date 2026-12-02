@@ -686,6 +686,71 @@ async function navigateAndWait(tabId, targetUrl, currentUrl, timeoutMs = 10000) 
   return waitForTabLoad(tabId, timeoutMs, () => ext.tabs.update(tabId, { url: targetUrl }));
 }
 
+async function handleHistoryNavigation(tab, action) {
+  const apiMap = {
+    go_back: {
+      method: 'goBack',
+      unsupportedError: 'go_back is not supported in this browser.',
+      fallbackError: 'Unable to navigate back in tab history.',
+    },
+    go_forward: {
+      method: 'goForward',
+      unsupportedError: 'go_forward is not supported in this browser.',
+      fallbackError: 'Unable to navigate forward in tab history.',
+    },
+    reload_tab: {
+      method: 'reload',
+      unsupportedError: 'reload_tab is not supported in this browser.',
+      fallbackError: 'Unable to reload the target tab.',
+    },
+  };
+  const spec = apiMap[action];
+  if (!spec || typeof ext.tabs?.[spec.method] !== 'function') {
+    return { ok: false, error: spec ? spec.unsupportedError : 'Unsupported history action.' };
+  }
+
+  let loadOutcome;
+  try {
+    loadOutcome = await waitForTabLoad(tab.id, 10000, () => ext.tabs[spec.method](tab.id));
+  } catch (err) {
+    if (isTabClosedError(err)) {
+      return { ok: false, tabClosed: true, error: 'Target tab was closed.' };
+    }
+    return {
+      ok: false,
+      error: err?.message || spec.fallbackError,
+    };
+  }
+
+  if (loadOutcome.removed) {
+    return {
+      ok: false,
+      tabClosed: true,
+      error: 'Target tab was closed.',
+    };
+  }
+
+  let finalTab = tab;
+  try {
+    const refreshed = await ext.tabs.get(tab.id);
+    if (refreshed && isValidTabId(refreshed.id)) {
+      finalTab = refreshed;
+    }
+  } catch (err) {
+    if (isTabClosedError(err)) {
+      return { ok: false, tabClosed: true, error: 'Target tab was closed.' };
+    }
+  }
+
+  return {
+    ok: true,
+    action,
+    url: finalTab.url || finalTab.pendingUrl || '',
+    title: finalTab.title || '',
+    ...(loadOutcome.timedOut ? { loadTimedOut: true } : {}),
+  };
+}
+
 function clearOperatingOverlayQuietly(tabId) {
   if (!isValidTabId(tabId)) return;
   teardownMainWorldDiagnosticsQuietly(tabId);
@@ -1143,6 +1208,15 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
 
+        if (
+          toolName === 'go_back' ||
+          toolName === 'go_forward' ||
+          toolName === 'reload_tab'
+        ) {
+          sendResponse(await handleHistoryNavigation(tab, toolName));
+          return;
+        }
+
         let toolArgs = args;
         if (toolName === 'get_page_diagnostics') {
           const runCtx = normalizeRunContext(message.runContext, message.tabId);
@@ -1165,6 +1239,7 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         const mayTriggerNavigation =
           toolName === 'click_element' ||
+          toolName === 'press_key' ||
           (toolName === 'type_text' && Boolean(args?.pressEnter));
 
         let result;
