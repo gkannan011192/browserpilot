@@ -189,6 +189,7 @@ function startFixtureServer() {
     overlayUx: {},
     overlayHolds: {},
     overlayArrived: {},
+    sensitiveHitl: {},
   };
 
   const HOME_HTML = `<!doctype html>
@@ -338,6 +339,51 @@ function startFixtureServer() {
     });
     document.getElementById('overlay-apply-btn').addEventListener('click', () => {
       document.getElementById('overlay-status').textContent = 'Saved: ' + document.getElementById('overlay-note-input').value;
+    });
+  </script>
+</body>
+</html>`;
+
+  const SENSITIVE_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Sensitive Actions Fixture</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; margin: 0; padding: 32px; background: #f8fafc; color: #0f172a; }
+    .card { max-width: 640px; margin: 0 auto 20px; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 20px; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05); }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    p { margin: 0 0 16px; color: #475569; font-size: 14px; }
+    .actions { display: flex; gap: 12px; flex-wrap: wrap; }
+    button { padding: 10px 16px; border-radius: 8px; border: none; font-weight: 600; font-size: 14px; cursor: pointer; }
+    #delete-account-btn { background: #dc2626; color: #ffffff; }
+    #place-order-btn { background: #2563eb; color: #ffffff; }
+    #status-log { margin-top: 16px; padding: 10px 12px; border-radius: 8px; background: #f1f5f9; font-family: ui-monospace, monospace; font-size: 13px; color: #0f172a; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Account &amp; Billing Controls</h1>
+    <p>High-risk side-effect controls protected by BrowserPilot Sensitive Action HITL confirmation.</p>
+    <div class="actions">
+      <button id="delete-account-btn" type="button">Delete Account</button>
+      <button id="place-order-btn" type="button">Place Order</button>
+    </div>
+    <div id="status-log">Status: idle (deletes=0, orders=0)</div>
+  </div>
+  <script>
+    window.__sensitiveCounts = { deletes: 0, orders: 0 };
+    const updateStatus = (label) => {
+      document.getElementById('status-log').textContent =
+        'Status: ' + label + ' (deletes=' + window.__sensitiveCounts.deletes + ', orders=' + window.__sensitiveCounts.orders + ')';
+    };
+    document.getElementById('delete-account-btn').addEventListener('click', () => {
+      window.__sensitiveCounts.deletes += 1;
+      updateStatus('Account deleted');
+    });
+    document.getElementById('place-order-btn').addEventListener('click', () => {
+      window.__sensitiveCounts.orders += 1;
+      updateStatus('Order placed');
     });
   </script>
 </body>
@@ -607,6 +653,58 @@ function startFixtureServer() {
       );
     }
 
+    // Scenario O: Sensitive action HITL confirmation (Issue #7)
+    if (userPrompt.includes('[SENSITIVE_DENY]')) {
+      if (toolMsgs.length === 0) {
+        return toolCall('sd1', 'get_page_context', { includeText: false });
+      }
+      if (toolMsgs.length === 1) {
+        const ctx = JSON.parse(toolMsgs[0].content);
+        const delBtn = ctx.elements.find((e) => e.text === 'Delete Account');
+        return toolCall('sd2', 'click_element', { agentId: delBtn.id });
+      }
+      state.sensitiveHitl.denyResult = JSON.parse(toolMsgs[1].content);
+      return finalMsg(
+        'SENSITIVE_DENY_SUCCESS: user denied Delete Account (' +
+          Boolean(state.sensitiveHitl.denyResult?.userDenied) +
+          ').',
+      );
+    }
+
+    if (userPrompt.includes('[SENSITIVE_ALLOW]')) {
+      if (toolMsgs.length === 0) {
+        return toolCall('sa1', 'get_page_context', { includeText: false });
+      }
+      if (toolMsgs.length === 1) {
+        const ctx = JSON.parse(toolMsgs[0].content);
+        const orderBtn = ctx.elements.find((e) => e.text === 'Place Order');
+        return toolCall('sa2', 'click_element', { agentId: orderBtn.id });
+      }
+      state.sensitiveHitl.allowResult = JSON.parse(toolMsgs[1].content);
+      return finalMsg(
+        'SENSITIVE_ALLOW_SUCCESS: user allowed Place Order (' +
+          Boolean(state.sensitiveHitl.allowResult?.ok) +
+          ').',
+      );
+    }
+
+    if (userPrompt.includes('[SENSITIVE_AUTONOMOUS]')) {
+      if (toolMsgs.length === 0) {
+        return toolCall('su1', 'get_page_context', { includeText: false });
+      }
+      if (toolMsgs.length === 1) {
+        const ctx = JSON.parse(toolMsgs[0].content);
+        const delBtn = ctx.elements.find((e) => e.text === 'Delete Account');
+        return toolCall('su2', 'click_element', { agentId: delBtn.id });
+      }
+      state.sensitiveHitl.autoResult = JSON.parse(toolMsgs[1].content);
+      return finalMsg(
+        'SENSITIVE_AUTONOMOUS_SUCCESS: autonomous mode clicked Delete Account (' +
+          Boolean(state.sensitiveHitl.autoResult?.ok) +
+          ').',
+      );
+    }
+
     return finalMsg('OK');
   }
 
@@ -687,6 +785,12 @@ function startFixtureServer() {
     if (req.url === '/overlay-fixture') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(OVERLAY_HTML);
+      return;
+    }
+
+    if (req.url === '/sensitive-fixture') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(SENSITIVE_HTML);
       return;
     }
 
@@ -1824,7 +1928,153 @@ try {
     assert.equal(postRun.noteValue, 'Verified overlay UX', 'type_text must populate input value');
   });
 
-  // TEST 11: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect
+  // TEST 11: Sensitive Action HITL confirmation & Autonomy Mode (Issue #7)
+  await test('Live Chrome: sensitive action HITL pauses on Delete Account / Place Order (Deny, Allow once, and Autonomous mode)', async () => {
+    await cdp.send('Page.navigate', { url: fixture.baseUrl + '/sensitive-fixture' }, pageSession);
+    await waitFor(
+      () => cdp.eval(pageSession, `document.readyState === 'complete' && document.title === 'Sensitive Actions Fixture'`),
+      { label: 'sensitive-fixture load' },
+    );
+
+    const captureIssue7Dir = process.env.CAPTURE_ISSUE7_FRAMES || '';
+    const captureIssue7Frame = async (sessionId, filename) => {
+      if (!captureIssue7Dir) return;
+      fs.mkdirSync(captureIssue7Dir, { recursive: true });
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
+      fs.writeFileSync(path.join(captureIssue7Dir, filename), Buffer.from(shot.data, 'base64'));
+    };
+
+    // Verify default Autonomy Mode is ask_sensitive in Settings
+    const defaultMode = await cdp.eval(
+      panelSession,
+      `(() => {
+        const panel = document.getElementById('settings-panel');
+        if (panel.classList.contains('hidden')) document.getElementById('toggle-settings').click();
+        return document.getElementById('autonomy-mode-select').value;
+      })()`,
+    );
+    assert.equal(defaultMode, 'ask_sensitive', 'Autonomy Mode must default to ask_sensitive');
+    await captureIssue7Frame(panelSession, 'panel-01-settings.png');
+    await cdp.eval(
+      panelSession,
+      `if (!document.getElementById('settings-panel').classList.contains('hidden')) document.getElementById('toggle-settings').click()`,
+    );
+
+    // (a) Deny flow: clicking "Delete Account" pauses with #hitl-banner and amber hitl overlay; Deny cancels click
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('clear-chat').click();
+        document.getElementById('prompt-input').value = '[SENSITIVE_DENY] Delete my account';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+
+    await waitFor(
+      () =>
+        cdp.eval(
+          panelSession,
+          `!document.getElementById('hitl-banner').classList.contains('hidden') &&
+           document.getElementById('hitl-title').textContent.includes('Confirm Sensitive Action') &&
+           document.getElementById('hitl-reason').textContent.includes('Delete Account') &&
+           document.getElementById('hitl-resume-btn').textContent === 'Allow once' &&
+           document.getElementById('hitl-cancel-btn').textContent === 'Deny'`,
+        ),
+      { timeoutMs: 12000, label: 'Confirm Sensitive Action banner for Delete Account' },
+    );
+
+    const hitlOverlayMode = await cdp.eval(
+      pageSession,
+      `document.getElementById('browserpilot-overlay-host')?.shadowRoot?.getElementById('hud')?.getAttribute('data-mode') || ''`,
+    );
+    assert.equal(hitlOverlayMode, 'hitl', 'In-page overlay must switch to amber hitl mode during sensitive action pause');
+    await captureIssue7Frame(panelSession, 'panel-02-delete-hitl.png');
+    await captureIssue7Frame(pageSession, 'page-02-delete-hitl.png');
+
+    await cdp.eval(panelSession, `document.getElementById('hitl-cancel-btn').click()`);
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('SENSITIVE_DENY_SUCCESS')`),
+      { timeoutMs: 12000, label: 'SENSITIVE_DENY_SUCCESS in chat log' },
+    );
+    const countsAfterDeny = await cdp.eval(pageSession, `window.__sensitiveCounts`);
+    assert.equal(countsAfterDeny.deletes, 0, 'Denying Delete Account must prevent the click');
+    assert.equal(fixture.state.sensitiveHitl.denyResult?.userDenied, true, 'Deny must return userDenied: true to the LLM');
+    await captureIssue7Frame(panelSession, 'panel-03-denied.png');
+
+    // (b) Allow once flow: clicking "Place Order" pauses with #hitl-banner; Allow once executes click
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[SENSITIVE_ALLOW] Place my order';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+
+    await waitFor(
+      () =>
+        cdp.eval(
+          panelSession,
+          `!document.getElementById('hitl-banner').classList.contains('hidden') &&
+           document.getElementById('hitl-reason').textContent.includes('Place Order')`,
+        ),
+      { timeoutMs: 12000, label: 'Confirm Sensitive Action banner for Place Order' },
+    );
+    await captureIssue7Frame(panelSession, 'panel-04-order-hitl.png');
+
+    await cdp.eval(panelSession, `document.getElementById('hitl-resume-btn').click()`);
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('SENSITIVE_ALLOW_SUCCESS')`),
+      { timeoutMs: 12000, label: 'SENSITIVE_ALLOW_SUCCESS in chat log' },
+    );
+    const countsAfterAllow = await cdp.eval(pageSession, `window.__sensitiveCounts`);
+    assert.equal(countsAfterAllow.orders, 1, 'Allow once must execute the Place Order click');
+    await captureIssue7Frame(panelSession, 'panel-05-allowed.png');
+    await captureIssue7Frame(pageSession, 'page-05-allowed.png');
+
+    // (c) Autonomous mode: persists across reload and proceeds on Delete Account without pausing
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        const panel = document.getElementById('settings-panel');
+        if (panel.classList.contains('hidden')) document.getElementById('toggle-settings').click();
+        document.getElementById('autonomy-mode-select').value = 'autonomous';
+        document.getElementById('save-settings').click();
+      })()`,
+    );
+    await cdp.send('Page.reload', {}, panelSession);
+    await waitFor(
+      () => cdp.eval(panelSession, `document.readyState === 'complete' && document.getElementById('step-status')?.textContent === 'Autonomous mode'`),
+      { label: 'sidepanel reload with persisted autonomous mode' },
+    );
+
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[SENSITIVE_AUTONOMOUS] Delete account autonomously';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('SENSITIVE_AUTONOMOUS_SUCCESS')`),
+      { timeoutMs: 12000, label: 'SENSITIVE_AUTONOMOUS_SUCCESS without HITL pause' },
+    );
+    const countsAfterAuto = await cdp.eval(pageSession, `window.__sensitiveCounts`);
+    assert.equal(countsAfterAuto.deletes, 1, 'Autonomous mode must click Delete Account without pausing');
+    await captureIssue7Frame(panelSession, 'panel-06-autonomous.png');
+
+    // Restore default ask_sensitive mode for subsequent tests
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        const panel = document.getElementById('settings-panel');
+        if (panel.classList.contains('hidden')) document.getElementById('toggle-settings').click();
+        document.getElementById('autonomy-mode-select').value = 'ask_sensitive';
+        document.getElementById('save-settings').click();
+      })()`,
+    );
+  });
+
+  // TEST 12: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect
   await test('Live Chrome: closing panel mid-run clears overlays on ALL pinned tabs via BROWSERPILOT_PIN_TABS', async () => {
     await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
     await waitFor(

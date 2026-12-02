@@ -73,6 +73,14 @@
             spellcheck="false"
           />
         </label>
+        <label class="field">
+          <span>Autonomy Mode</span>
+          <select id="autonomy-mode-select">
+            <option value="ask_sensitive">Ask on sensitive actions</option>
+            <option value="autonomous">Autonomous</option>
+          </select>
+          <span class="field-hint">Ask on sensitive actions pauses before destructive, payment, or submission actions. CAPTCHA, cross-origin, and tab guardrails always stay active.</span>
+        </label>
         <div class="settings-section">
           <div class="settings-section-title">Developer Diagnostics</div>
           <label class="toggle-field">
@@ -114,7 +122,7 @@
           placeholder="Instruct the agent on this tab... (Enter to run, Shift+Enter for newline)"
         ></textarea>
         <div class="composer-row">
-          <span id="step-status" class="muted" aria-live="polite">Autonomous mode</span>
+          <span id="step-status" class="muted" aria-live="polite">Ask on sensitive actions</span>
           <button id="stop-btn" class="btn-danger hidden" type="button">Stop</button>
           <button id="send-btn" class="btn-primary" type="submit">Run</button>
         </div>

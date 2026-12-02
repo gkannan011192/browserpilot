@@ -2107,6 +2107,542 @@ await check('Issue #19 VM tests (SVG arrow cursor, scan sweep, extraction feedba
   );
 });
 
+// 11. Issue #7 VM tests: Sensitive Action HITL confirmation & Autonomy Mode
+await check(
+  'Issue #7 VM tests (autonomyMode defaults/persistence, sensitive heuristics, confirmedSensitiveAction, CAPTCHA intact, Allow/Deny flow)',
+  async () => {
+    const contentSource = fs.readFileSync(path.join(ROOT, 'content.js'), 'utf8');
+    const sidepanelSource = fs.readFileSync(path.join(ROOT, 'sidepanel.js'), 'utf8');
+    // --- (a) content.js VM: sensitive click/submit/payment detection, non-sensitive passthrough, confirmedSensitiveAction, CAPTCHA intact ---
+    let contentOnMessage = null;
+    class FakeHTMLInputElement {
+      constructor(tag = 'INPUT', attrs = {}) {
+        this.nodeType = 1;
+        this.tagName = tag.toUpperCase();
+        this.isConnected = true;
+        this.attrs = { ...attrs };
+        this.type = attrs.type || (this.tagName === 'BUTTON' ? 'button' : 'text');
+        this.value = attrs.value || '';
+        this.placeholder = attrs.placeholder || '';
+        this.innerText = attrs.text || '';
+        this.textContent = attrs.text || '';
+        this.disabled = false;
+        this.readOnly = false;
+        this.isContentEditable = false;
+        this.form = attrs.form || null;
+        this.parentElement = attrs.parentElement || null;
+        this.style = {};
+        this.clickedCount = 0;
+        this.dispatchedEvents = [];
+        this.children = [];
+      }
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+      }
+      setAttribute(k, v) {
+        this.attrs[k] = String(v);
+      }
+      removeAttribute(k) {
+        delete this.attrs[k];
+      }
+      getRootNode() {
+        return fakeDoc;
+      }
+      getBoundingClientRect() {
+        return { top: 100, left: 40, bottom: 140, right: 200, width: 160, height: 40 };
+      }
+      scrollIntoView() {}
+      focus() {}
+      click() {
+        this.clickedCount += 1;
+      }
+      appendChild(c) {
+        this.children.push(c);
+        return c;
+      }
+      addEventListener() {}
+      remove() {}
+      dispatchEvent(ev) {
+        this.dispatchedEvents.push(ev?.type || 'event');
+        return true;
+      }
+      closest(sel) {
+        if (sel === 'form' && this.form) return this.form;
+        return null;
+      }
+      querySelectorAll(sel) {
+        if (sel === 'input, textarea, select') return this.children.filter((c) => ['INPUT', 'TEXTAREA', 'SELECT'].includes(c.tagName));
+        if (sel === 'legend, h1, h2, h3, h4, [role="heading"]') return this.children.filter((c) => ['LEGEND', 'H1', 'H2', 'H3', 'H4'].includes(c.tagName));
+        if (sel === 'button, input[type="submit"], input[type="image"]') return this.children.filter((c) => c.tagName === 'BUTTON' || (c.tagName === 'INPUT' && c.type === 'submit'));
+        return [];
+      }
+    }
+    class FakeHTMLTextAreaElement extends FakeHTMLInputElement {}
+    class FakeHTMLSelectElement extends FakeHTMLInputElement {}
+    class FakeHTMLFormElement extends FakeHTMLInputElement {
+      constructor(attrs = {}) {
+        super('FORM', attrs);
+        this.submitCount = 0;
+      }
+      requestSubmit() {
+        this.submitCount += 1;
+      }
+      submit() {
+        this.submitCount += 1;
+      }
+    }
+
+    const deleteBtn = new FakeHTMLInputElement('BUTTON', {
+      'data-browserpilot-id': 'e1',
+      type: 'button',
+      text: 'Delete Account',
+    });
+    const safeBtn = new FakeHTMLInputElement('BUTTON', {
+      'data-browserpilot-id': 'e2',
+      type: 'button',
+      text: 'Apply Changes',
+    });
+    const ariaCancelSubBtn = new FakeHTMLInputElement('BUTTON', {
+      'data-browserpilot-id': 'e3',
+      type: 'button',
+      'aria-label': 'Cancel Subscription',
+      text: 'Continue',
+    });
+    const paySubmitInput = new FakeHTMLInputElement('INPUT', {
+      'data-browserpilot-id': 'e4',
+      type: 'submit',
+      value: 'Pay Now',
+    });
+
+    const checkoutForm = new FakeHTMLFormElement({ id: 'billing-details-form' });
+    const cardInput = new FakeHTMLInputElement('INPUT', {
+      'data-browserpilot-id': 'e5',
+      type: 'text',
+      autocomplete: 'cc-number',
+      placeholder: 'Card Number',
+      form: checkoutForm,
+    });
+    const noteInCheckoutForm = new FakeHTMLInputElement('INPUT', {
+      'data-browserpilot-id': 'e6',
+      type: 'text',
+      name: 'promo',
+      placeholder: 'Promo code',
+      form: checkoutForm,
+    });
+    const genericSubmitInPaymentForm = new FakeHTMLInputElement('BUTTON', {
+      'data-browserpilot-id': 'e7',
+      type: 'submit',
+      text: 'Confirm',
+      form: checkoutForm,
+    });
+    checkoutForm.children.push(cardInput, noteInCheckoutForm, genericSubmitInPaymentForm);
+
+    const captchaDeleteBtn = new FakeHTMLInputElement('BUTTON', {
+      'data-browserpilot-id': 'e8',
+      type: 'button',
+      class: 'g-recaptcha',
+      'data-sitekey': 'fake-key',
+      text: 'Delete Account',
+    });
+
+    const allEls = [
+      deleteBtn,
+      safeBtn,
+      ariaCancelSubBtn,
+      paySubmitInput,
+      cardInput,
+      noteInCheckoutForm,
+      genericSubmitInPaymentForm,
+      captchaDeleteBtn,
+    ];
+    const byBpId = new Map(allEls.map((el) => [el.getAttribute('data-browserpilot-id'), el]));
+
+    const fakeDoc = {
+      title: 'Billing & Account',
+      body: { innerText: 'Billing & Account' },
+      documentElement: {
+        scrollHeight: 800,
+        appendChild() {},
+      },
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: (sel) => {
+        const m = String(sel).match(/\[data-browserpilot-id="([^"]+)"\]/);
+        if (m) {
+          const hit = byBpId.get(m[1]);
+          return hit ? [hit] : [];
+        }
+        return [];
+      },
+      createElement: (tag) => {
+        const node = new FakeHTMLInputElement(tag);
+        node.attachShadow = () => ({
+          appendChild() {},
+          querySelector: () => null,
+        });
+        return node;
+      },
+      createElementNS: (_ns, tag) => new FakeHTMLInputElement(tag),
+    };
+
+    const contentSandbox = {
+      window: null,
+      globalThis: {},
+      document: fakeDoc,
+      chrome: {
+        runtime: {
+          onMessage: { addListener: (fn) => (contentOnMessage = fn) },
+          sendMessage: async () => ({ ok: true }),
+        },
+      },
+      HTMLInputElement: FakeHTMLInputElement,
+      HTMLTextAreaElement: FakeHTMLTextAreaElement,
+      HTMLSelectElement: FakeHTMLSelectElement,
+      HTMLFormElement: FakeHTMLFormElement,
+      Event: class Event {
+        constructor(type) {
+          this.type = type;
+        }
+      },
+      MouseEvent: class MouseEvent {
+        constructor(type) {
+          this.type = type;
+        }
+      },
+      KeyboardEvent: class KeyboardEvent {
+        constructor(type) {
+          this.type = type;
+          this.defaultPrevented = false;
+        }
+      },
+      CSS: { escape: (s) => s },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      innerHeight: 800,
+      innerWidth: 1200,
+      scrollY: 0,
+      location: { href: 'https://shop.example.test/account' },
+      setTimeout,
+      clearTimeout,
+      Promise,
+      Set,
+      Map,
+      Array,
+      Object,
+      RegExp,
+      Number,
+      String,
+      Math,
+      Date,
+      console: { log() {}, warn() {}, error() {} },
+    };
+    contentSandbox.window = contentSandbox;
+    contentSandbox.globalThis = contentSandbox;
+    vm.runInNewContext(contentSource, contentSandbox, { filename: 'content.js' });
+
+    const callContent = (toolName, args) =>
+      new Promise((resolve) => {
+        contentOnMessage(
+          { type: 'BROWSERPILOT_DOM_ACTION', toolName, args },
+          {},
+          resolve,
+        );
+      });
+
+    // 1. Sensitive click ("Delete Account") is blocked when unconfirmed and NOT clicked
+    const delBlocked = await callContent('click_element', { agentId: 'e1' });
+    assert.equal(delBlocked.ok, false);
+    assert.equal(delBlocked.sensitiveActionRequired, true);
+    assert.ok(delBlocked.actionSummary.includes('Delete Account'));
+    assert.equal(delBlocked.targetLabel, 'Delete Account');
+    assert.ok(delBlocked.matchedReason.toLowerCase().includes('delete'));
+    assert.equal(deleteBtn.clickedCount, 0, 'Unconfirmed sensitive click must NOT execute click()');
+
+    // 2. Same sensitive click executes cleanly when confirmedSensitiveAction: true
+    const delConfirmed = await callContent('click_element', {
+      agentId: 'e1',
+      confirmedSensitiveAction: true,
+    });
+    assert.equal(delConfirmed.ok, true);
+    assert.equal(deleteBtn.clickedCount, 1, 'Confirmed sensitive click must execute click()');
+
+    // 3. Non-sensitive click ("Apply Changes") executes immediately without confirmation
+    const safeRes = await callContent('click_element', { agentId: 'e2' });
+    assert.equal(safeRes.ok, true);
+    assert.equal(safeBtn.clickedCount, 1, 'Non-sensitive click must execute immediately');
+
+    // 4. aria-label="Cancel Subscription" and <input type="submit" value="Pay Now"> detected
+    const ariaBlocked = await callContent('click_element', { agentId: 'e3' });
+    assert.equal(ariaBlocked.ok, false);
+    assert.equal(ariaBlocked.sensitiveActionRequired, true);
+    assert.equal(ariaCancelSubBtn.clickedCount, 0);
+
+    const payBlocked = await callContent('click_element', { agentId: 'e4' });
+    assert.equal(payBlocked.ok, false);
+    assert.equal(payBlocked.sensitiveActionRequired, true);
+    assert.equal(paySubmitInput.clickedCount, 0);
+
+    // 5. Generic submit button inside payment form (containing cc-number) detected
+    const formSubmitBlocked = await callContent('click_element', { agentId: 'e7' });
+    assert.equal(formSubmitBlocked.ok, false);
+    assert.equal(formSubmitBlocked.sensitiveActionRequired, true);
+    assert.ok(formSubmitBlocked.matchedReason.toLowerCase().includes('cc number'));
+    assert.equal(genericSubmitInPaymentForm.clickedCount, 0);
+
+    // 6. type_text into cc-number field detected even without pressEnter; executes when confirmed
+    const cardBlocked = await callContent('type_text', { agentId: 'e5', text: '4111' });
+    assert.equal(cardBlocked.ok, false);
+    assert.equal(cardBlocked.sensitiveActionRequired, true);
+    assert.equal(cardInput.value, '', 'Unconfirmed payment field type_text must NOT mutate input value');
+
+    const cardConfirmed = await callContent('type_text', {
+      agentId: 'e5',
+      text: '4111',
+      confirmedSensitiveAction: true,
+    });
+    assert.equal(cardConfirmed.ok, true);
+    assert.equal(cardInput.value, '4111');
+
+    // 7. type_text with pressEnter: true on non-card input inside payment form is blocked before submit
+    const enterSubmitBlocked = await callContent('type_text', {
+      agentId: 'e6',
+      text: 'SAVE10',
+      pressEnter: true,
+    });
+    assert.equal(enterSubmitBlocked.ok, false);
+    assert.equal(enterSubmitBlocked.sensitiveActionRequired, true);
+    assert.equal(checkoutForm.submitCount, 0, 'Unconfirmed high-risk form Enter submit must NOT submit form');
+
+    // 8. CAPTCHA element is STILL blocked with humanRequired: true even when confirmedSensitiveAction: true (autonomous mode)
+    const captchaBlocked = await callContent('click_element', {
+      agentId: 'e8',
+      confirmedSensitiveAction: true,
+    });
+    assert.equal(captchaBlocked.ok, false);
+    assert.equal(captchaBlocked.humanRequired, true, 'confirmedSensitiveAction must NEVER bypass CAPTCHA guardrails');
+    assert.equal(captchaDeleteBtn.clickedCount, 0);
+
+    // --- (b) sidepanel.js VM: defaults, persistence/normalization, Allow once / Deny / autonomous / LLM spoof stripping ---
+    class FakeClassList {
+      constructor(init = []) {
+        this.set = new Set(init);
+      }
+      add(...c) {
+        c.forEach((x) => this.set.add(x));
+      }
+      remove(...c) {
+        c.forEach((x) => this.set.delete(x));
+      }
+      toggle(c, force) {
+        if (force === undefined) {
+          if (this.set.has(c)) this.set.delete(c);
+          else this.set.add(c);
+        } else if (force) this.set.add(c);
+        else this.set.delete(c);
+      }
+      contains(c) {
+        return this.set.has(c);
+      }
+    }
+    class FakeSpEl {
+      constructor(id = '') {
+        this.id = id;
+        this.value = '';
+        this.checked = false;
+        this.disabled = false;
+        this.textContent = '';
+        this.title = '';
+        this.style = {};
+        this.attrs = {};
+        this.listeners = new Map();
+        this.classList = new FakeClassList(id === 'hitl-banner' || id === 'settings-panel' ? ['hidden'] : []);
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(fn);
+      }
+      removeEventListener(type, fn) {
+        this.listeners.get(type)?.delete(fn);
+      }
+      click() {
+        for (const fn of Array.from(this.listeners.get('click') || [])) fn();
+      }
+      setAttribute(k, v) {
+        this.attrs[k] = String(v);
+      }
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+      }
+      appendChild() {}
+      querySelector() {
+        return null;
+      }
+      focus() {}
+    }
+
+    const spEls = new Map();
+    const getSpEl = (id) => {
+      if (!spEls.has(id)) spEls.set(id, new FakeSpEl(id));
+      return spEls.get(id);
+    };
+    const storedConfigs = [];
+    const toolCallsSent = [];
+    const operatingCalls = [];
+
+    const spSandbox = {
+      globalThis: {},
+      window: null,
+      document: {
+        getElementById: (id) => getSpEl(id),
+        createElement: (tag) => new FakeSpEl(tag),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      },
+      chrome: {
+        storage: {
+          local: {
+            get: async () => ({}),
+            set: async (obj) => {
+              storedConfigs.push(obj);
+            },
+          },
+        },
+        runtime: {
+          connect: () => ({ postMessage: () => {}, onDisconnect: { addListener: () => {} } }),
+          onMessage: { addListener: () => {} },
+          sendMessage: async (msg) => {
+            if (msg?.type === 'BROWSERPILOT_SET_OPERATING') {
+              operatingCalls.push(msg);
+              return { ok: true };
+            }
+            if (msg?.type === 'BROWSERPILOT_EXEC_TOOL') {
+              toolCallsSent.push(msg);
+              if (msg.toolName === 'click_element' && !msg.args?.confirmedSensitiveAction) {
+                return {
+                  ok: false,
+                  sensitiveActionRequired: true,
+                  actionSummary: 'Click "Place Order"',
+                  targetLabel: 'Place Order',
+                  matchedReason: 'Sensitive action keyword "place order"',
+                  url: 'https://shop.example.test/checkout',
+                };
+              }
+              return { ok: true, clicked: msg.args?.agentId || 'e1', text: 'Place Order' };
+            }
+            return { ok: true, tab: { id: 1, title: 'Shop', url: 'https://shop.example.test/checkout' } };
+          },
+        },
+        tabs: { onActivated: { addListener: () => {} }, onUpdated: { addListener: () => {} } },
+      },
+      URL,
+      Promise,
+      Set,
+      Map,
+      Array,
+      Object,
+      RegExp,
+      Number,
+      String,
+      Math,
+      JSON,
+      Date,
+      AbortController,
+      DOMException,
+      setTimeout,
+      clearTimeout,
+      console: { log() {}, warn() {}, error() {} },
+    };
+    spSandbox.window = spSandbox;
+    spSandbox.globalThis = spSandbox;
+    spSandbox.window.addEventListener = () => {};
+
+    const instrumentedSp = `${sidepanelSource}\n;globalThis.__issue7Exports = {
+      createDefaultConfig,
+      normalizeAndMigrateConfig,
+      getActiveRunConfig,
+      executeToolWithHITL,
+      els,
+    };`;
+    vm.runInNewContext(instrumentedSp, spSandbox, { filename: 'sidepanel.js' });
+    const sp7 = spSandbox.__issue7Exports;
+
+    // Default autonomyMode is ask_sensitive
+    assert.equal(sp7.createDefaultConfig().autonomyMode, 'ask_sensitive');
+    assert.equal(sp7.normalizeAndMigrateConfig({}).config.autonomyMode, 'ask_sensitive');
+    assert.equal(sp7.normalizeAndMigrateConfig({ autonomyMode: 'autonomous' }).config.autonomyMode, 'autonomous');
+    assert.equal(sp7.normalizeAndMigrateConfig({ autonomyMode: 'invalid_mode' }).config.autonomyMode, 'ask_sensitive');
+
+    const makeRunState = (autonomyMode) => ({
+      view: { stepsEl: new FakeSpEl(), bodyEl: new FakeSpEl() },
+      stepLines: [],
+      signal: new AbortController().signal,
+      rootTabId: 1,
+      targetTabId: 1,
+      ownedTabIds: new Set(),
+      allowedTabIds: new Set([1]),
+      tabMetaById: new Map([[1, { title: 'Shop', url: 'https://shop.example.test/checkout' }]]),
+      currentTabUrl: 'https://shop.example.test/checkout',
+      promptText: 'Buy it',
+      dismissedChallengeTextKeys: new Set(),
+      autonomyMode,
+      diagnostics: { enabled: false, localhostOnly: true },
+    });
+
+    // Deny flow in ask_sensitive mode (also verifies LLM-supplied confirmedSensitiveAction: true is stripped!)
+    toolCallsSent.length = 0;
+    operatingCalls.length = 0;
+    const denyRun = makeRunState('ask_sensitive');
+    const denyPromise = sp7.executeToolWithHITL(
+      'click_element',
+      { agentId: 'e9', confirmedSensitiveAction: true },
+      denyRun,
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(sp7.els.hitlBanner.classList.contains('hidden'), false, 'Banner must be visible on sensitive click');
+    assert.equal(sp7.els.hitlTitle.textContent, 'Confirm Sensitive Action');
+    assert.equal(sp7.els.hitlResumeBtn.textContent, 'Allow once');
+    assert.equal(sp7.els.hitlCancelBtn.textContent, 'Deny');
+    assert.ok(sp7.els.hitlReason.textContent.includes('Place Order'));
+    assert.ok(sp7.els.hitlReason.textContent.includes('https://shop.example.test/checkout'));
+    assert.ok(
+      operatingCalls.some((c) => c.mode === 'hitl'),
+      'Sensitive action pause must switch overlay to amber hitl mode',
+    );
+    assert.equal(
+      toolCallsSent[0].args.confirmedSensitiveAction,
+      undefined,
+      'LLM-supplied confirmedSensitiveAction must be stripped in ask_sensitive mode',
+    );
+    sp7.els.hitlCancelBtn.click();
+    const denyOut = await denyPromise;
+    assert.equal(denyOut.paused, true);
+    assert.equal(denyOut.result.ok, false);
+    assert.equal(denyOut.result.userDenied, true);
+    assert.equal(toolCallsSent.length, 1, 'Denied action must not be re-invoked');
+
+    // Allow once flow in ask_sensitive mode
+    toolCallsSent.length = 0;
+    const allowRun = makeRunState('ask_sensitive');
+    const allowPromise = sp7.executeToolWithHITL('click_element', { agentId: 'e9' }, allowRun);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(sp7.els.hitlBanner.classList.contains('hidden'), false);
+    sp7.els.hitlResumeBtn.click();
+    const allowOut = await allowPromise;
+    assert.equal(allowOut.paused, true);
+    assert.equal(allowOut.result.ok, true);
+    assert.equal(toolCallsSent.length, 2, 'Approved action must be re-invoked once');
+    assert.equal(toolCallsSent[1].args.confirmedSensitiveAction, true, 'Re-invoked tool must set confirmedSensitiveAction: true');
+
+    // Autonomous mode bypasses sensitive action prompt in one round-trip
+    toolCallsSent.length = 0;
+    const autoRun = makeRunState('autonomous');
+    const autoOut = await sp7.executeToolWithHITL('click_element', { agentId: 'e9' }, autoRun);
+    assert.equal(autoOut.paused, false);
+    assert.equal(autoOut.result.ok, true);
+    assert.equal(toolCallsSent.length, 1);
+    assert.equal(toolCallsSent[0].args.confirmedSensitiveAction, true);
+  },
+);
+
 const failedCount = results.filter((r) => !r.ok).length;
 console.log(`\nSummary: ${results.length - failedCount}/${results.length} checks passed.`);
 if (failedCount > 0) process.exit(1);

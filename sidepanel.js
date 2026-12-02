@@ -3,6 +3,8 @@
 const ext = globalThis.browser ?? globalThis.chrome;
 
 const CONFIG_VERSION = 2;
+const DEFAULT_AUTONOMY_MODE = 'ask_sensitive';
+const VALID_AUTONOMY_MODES = new Set(['ask_sensitive', 'autonomous']);
 const MAX_STEPS = 25;
 const MAX_CONSECUTIVE_FAILURES = 5;
 const MAX_HISTORY_MESSAGES = 20;
@@ -221,6 +223,7 @@ const els = {
   baseUrlInput: document.getElementById('baseurl-input'),
   keyField: document.getElementById('key-field'),
   apiKeyInput: document.getElementById('apikey-input'),
+  autonomyModeSelect: document.getElementById('autonomy-mode-select'),
   diagnosticsEnabledInput: document.getElementById('diagnostics-enabled-input'),
   diagnosticsLocalhostField: document.getElementById('diagnostics-localhost-field'),
   diagnosticsLocalhostInput: document.getElementById('diagnostics-localhost-input'),
@@ -254,6 +257,7 @@ function createDefaultConfig() {
     configVersion: CONFIG_VERSION,
     provider: 'gemini',
     providers,
+    autonomyMode: DEFAULT_AUTONOMY_MODE,
     developerDiagnostics: {
       enabled: false,
       localhostOnly: true,
@@ -272,6 +276,24 @@ const conversationHistory = [];
 
 function isValidProvider(p) {
   return typeof p === 'string' && Object.prototype.hasOwnProperty.call(DEFAULTS, p);
+}
+
+function normalizeAutonomyMode(mode) {
+  return typeof mode === 'string' && VALID_AUTONOMY_MODES.has(mode)
+    ? mode
+    : DEFAULT_AUTONOMY_MODE;
+}
+
+function getIdleStatusText() {
+  return normalizeAutonomyMode(config.autonomyMode) === 'autonomous'
+    ? 'Autonomous mode'
+    : 'Ask on sensitive actions';
+}
+
+function syncIdleStepStatus() {
+  if (!runInProgress && els.stepStatus) {
+    els.stepStatus.textContent = getIdleStatusText();
+  }
 }
 
 function providerSupportsKey(p) {
@@ -370,6 +392,8 @@ function normalizeAndMigrateConfig(raw) {
     needsPersist = true;
   }
 
+  next.autonomyMode = normalizeAutonomyMode(raw.autonomyMode);
+
   const rawDiag = raw.developerDiagnostics;
   if (rawDiag && typeof rawDiag === 'object') {
     next.developerDiagnostics = {
@@ -391,6 +415,7 @@ function getActiveRunConfig() {
     model: (pCfg.model || '').trim(),
     baseUrl: (pCfg.baseUrl || def.baseUrl || '').trim(),
     apiKey: providerSupportsKey(provider) ? (pCfg.apiKey || '').trim() : '',
+    autonomyMode: normalizeAutonomyMode(config.autonomyMode),
     developerDiagnostics: Object.freeze({
       enabled: Boolean(diag.enabled),
       localhostOnly: diag.localhostOnly !== false,
@@ -506,6 +531,9 @@ function renderSettingsForm(providerKey, syncDiagnostics = true) {
   els.baseUrlField.classList.toggle('hidden', !def.needsUrl);
   els.keyField.classList.toggle('hidden', !providerSupportsKey(p));
 
+  if (syncDiagnostics && els.autonomyModeSelect) {
+    els.autonomyModeSelect.value = normalizeAutonomyMode(config.autonomyMode);
+  }
   if (syncDiagnostics && els.diagnosticsEnabledInput && els.diagnosticsLocalhostInput) {
     const diag = config.developerDiagnostics || { enabled: false, localhostOnly: true };
     els.diagnosticsEnabledInput.checked = Boolean(diag.enabled);
@@ -538,6 +566,7 @@ async function loadConfig() {
   }
   renderSettingsForm(config.provider);
   syncHeaderSummary();
+  syncIdleStepStatus();
 }
 
 const configReady = loadConfig();
@@ -638,6 +667,7 @@ els.saveSettings.addEventListener('click', () => {
 
   config.provider = p;
   config.providers[p] = { model, baseUrl, apiKey };
+  config.autonomyMode = normalizeAutonomyMode(els.autonomyModeSelect?.value);
   config.developerDiagnostics = {
     enabled: Boolean(els.diagnosticsEnabledInput?.checked),
     localhostOnly:
@@ -647,6 +677,7 @@ els.saveSettings.addEventListener('click', () => {
   };
   Promise.resolve(ext.storage?.local?.set({ browserpilotConfig: config })).catch(() => {});
   syncHeaderSummary();
+  syncIdleStepStatus();
   setSettingsNotice('');
   setSettingsOpen(false);
 });
@@ -1178,8 +1209,80 @@ async function executeToolWithHITL(toolName, args, runState) {
     }
   }
 
-  let result = await execTabTool(toolName, safeArgs, runState.targetTabId, buildRunContext(runState));
+  const outboundArgs = { ...safeArgs };
+  delete outboundArgs.confirmedSensitiveAction;
+  if (
+    runState.autonomyMode === 'autonomous' &&
+    (toolName === 'click_element' || toolName === 'type_text')
+  ) {
+    outboundArgs.confirmedSensitiveAction = true;
+  }
+
+  let result = await execTabTool(toolName, outboundArgs, runState.targetTabId, buildRunContext(runState));
   throwIfAborted(signal);
+
+  if (result?.ok === false && result?.sensitiveActionRequired === true) {
+    const actionSummary =
+      typeof result.actionSummary === 'string' && result.actionSummary.trim()
+        ? result.actionSummary.trim()
+        : toolName;
+    const targetLabel =
+      typeof result.targetLabel === 'string' && result.targetLabel.trim()
+        ? result.targetLabel.trim()
+        : safeArgs.agentId || safeArgs.selector || 'target element';
+    const pageUrl =
+      (typeof result.url === 'string' && result.url) ||
+      runState.currentTabUrl ||
+      'current page';
+    const matchedReason =
+      typeof result.matchedReason === 'string' && result.matchedReason.trim()
+        ? result.matchedReason.trim()
+        : 'Sensitive action detected';
+
+    const allowed = await waitForHITLBanner({
+      title: 'Confirm Sensitive Action',
+      reason: `${actionSummary} — Target: "${targetLabel}" on ${pageUrl} (${matchedReason}). Allow this action once?`,
+      confirmLabel: 'Allow once',
+      cancelLabel: 'Deny',
+      abortOnCancel: false,
+      operatingText: 'Paused — confirm sensitive action',
+      stepPausedLine: '|| awaiting confirmation for sensitive action: ' + actionSummary,
+      stepResumedLine: '|> sensitive action allowed once by user',
+      stepCancelledLine: '|> sensitive action denied by user',
+      cancelledBodyText: 'Sensitive action denied — continuing...',
+      view,
+      stepLines,
+      signal,
+      tabId: runState.targetTabId,
+    });
+    paused = true;
+    throwIfAborted(signal);
+
+    if (!allowed) {
+      return {
+        result: {
+          ok: false,
+          userDenied: true,
+          actionSummary,
+          targetLabel,
+          error: `User denied sensitive action: ${actionSummary} ("${targetLabel}").`,
+        },
+        paused: true,
+      };
+    }
+
+    setTabOperating(true, 'Running ' + toolName + '...', runState.targetTabId, {
+      diagnostics: runState.diagnostics,
+      mode: getToolOverlayMode(toolName),
+    });
+    result = await execTabTool(
+      toolName,
+      { ...outboundArgs, confirmedSensitiveAction: true },
+      runState.targetTabId,
+      buildRunContext(runState)
+    );
+    throwIfAborted(signal);
+  }
 
   if (newlyApprovedTabId !== null && result?.ok === false) {
     runState.allowedTabIds.delete(newlyApprovedTabId);
@@ -1933,6 +2036,7 @@ async function runAgent(promptText) {
     fatalStop: false,
     dismissedChallengeTextKeys: new Set(),
     tokenUsage: createTokenUsageState(),
+    autonomyMode: normalizeAutonomyMode(runConfig.autonomyMode),
     diagnostics: runConfig.developerDiagnostics || { enabled: false, localhostOnly: true },
   };
 
@@ -2431,7 +2535,7 @@ async function runAgent(promptText) {
     els.sendBtn.classList.remove('hidden');
     els.stopBtn.classList.add('hidden');
     els.clearChat.disabled = false;
-    els.stepStatus.textContent = 'Autonomous mode';
+    els.stepStatus.textContent = getIdleStatusText();
     abortController = null;
     runInProgress = false;
   }

@@ -76,6 +76,12 @@
   const CHALLENGE_BODY_SHORT_PATTERN =
     /\b(verify you are human|please verify you are a human|complete the captcha|i am not a robot|i'm not a robot)\b/i;
 
+  const SENSITIVE_ACTION_KEYWORD_RE =
+    /\b(delete|remove|destroy|erase|purge|deactivate|purchase|buy|checkout|check\s+out|pay|confirm\s+order|place\s+order|complete\s+order|submit\s+order|submit\s+payment|make\s+payment|send|publish|transfer|unsubscribe|cancel\s+subscription|close\s+account)\b/i;
+
+  const SENSITIVE_PAYMENT_FIELD_RE =
+    /\b(cc\s+number|cc\s+csc|cc\s+exp|card\s+number|cardnumber|credit\s+card|debit\s+card|cvv|cvc|security\s+code|routing\s+number|bank\s+account|iban)\b/i;
+
   const VALID_SCROLL_DIRECTIONS = new Set(['up', 'down', 'top', 'bottom']);
   const NON_TEXT_INPUT_TYPES = new Set([
     'checkbox',
@@ -2137,6 +2143,263 @@
     }
   }
 
+  function normalizeSensitiveMatchText(raw) {
+    if (raw === undefined || raw === null) return '';
+    return String(raw).replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  function safeGetAttr(el, attr) {
+    if (!el || typeof el.getAttribute !== 'function') return '';
+    try {
+      return el.getAttribute(attr) || '';
+    } catch {
+      return '';
+    }
+  }
+
+  function getAssociatedLabelText(el) {
+    if (!el) return '';
+    const parts = [];
+    if (el.labels && typeof el.labels.length === 'number') {
+      for (let i = 0; i < el.labels.length; i++) {
+        const lbl = el.labels[i];
+        const t = cleanText(lbl?.innerText || lbl?.textContent || '', 120);
+        if (t) parts.push(t);
+      }
+    }
+    if (!parts.length) {
+      const id = safeGetAttr(el, 'id');
+      if (id && typeof document?.querySelector === 'function') {
+        try {
+          const escaped =
+            typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+              ? CSS.escape(id)
+              : id.replace(/["\\]/g, '\\$&');
+          const lbl = document.querySelector('label[for="' + escaped + '"]');
+          if (lbl && !isIgnoredNode(lbl)) {
+            const t = cleanText(lbl.innerText || lbl.textContent || '', 120);
+            if (t) parts.push(t);
+          }
+        } catch {
+          // Ignore selector lookup errors
+        }
+      }
+    }
+    const parentLabel = closestAcrossShadow(el, 'label');
+    if (parentLabel && !isIgnoredNode(parentLabel)) {
+      const t = cleanText(parentLabel.innerText || parentLabel.textContent || '', 120);
+      if (t) parts.push(t);
+    }
+    return parts.join(' ');
+  }
+
+  function getElementReadableLabel(el, fallback = '') {
+    if (!el) return cleanText(fallback, 80) || 'element';
+    const tag = (el.tagName || '').toLowerCase();
+    const inputType = tag === 'input' ? (el.type || safeGetAttr(el, 'type') || 'text').toLowerCase() : '';
+    const isValueButton =
+      tag === 'input' && (inputType === 'submit' || inputType === 'button' || inputType === 'reset');
+    const candidates = [
+      cleanText(el.innerText || el.textContent || '', 80),
+      cleanText(safeGetAttr(el, 'aria-label'), 80),
+      cleanText(safeGetAttr(el, 'title'), 80),
+      isValueButton ? cleanText(el.value || safeGetAttr(el, 'value'), 80) : '',
+      cleanText(getAssociatedLabelText(el), 80),
+      cleanText(el.placeholder || safeGetAttr(el, 'placeholder'), 80),
+      cleanText(safeGetAttr(el, 'name'), 80),
+      cleanText(fallback, 80),
+      tag || 'element',
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+      if (candidates[i]) return candidates[i];
+    }
+    return 'element';
+  }
+
+  function getFieldPaymentSignal(el) {
+    if (!el) return '';
+    const combined = normalizeSensitiveMatchText(
+      [
+        safeGetAttr(el, 'autocomplete'),
+        safeGetAttr(el, 'name'),
+        safeGetAttr(el, 'id'),
+        el.placeholder || safeGetAttr(el, 'placeholder'),
+        safeGetAttr(el, 'aria-label'),
+        safeGetAttr(el, 'title'),
+        getAssociatedLabelText(el),
+      ].join(' ')
+    );
+    if (!combined) return '';
+    const match = combined.match(SENSITIVE_PAYMENT_FIELD_RE);
+    return match ? match[1] : '';
+  }
+
+  function isSubmitControl(el, form) {
+    if (!el) return false;
+    const tag = (el.tagName || '').toLowerCase();
+    const explicitType = safeGetAttr(el, 'type').toLowerCase();
+    const propType = (el.type || '').toLowerCase();
+    if (tag === 'input') {
+      return explicitType === 'submit' || propType === 'submit' || explicitType === 'image' || propType === 'image';
+    }
+    if (tag === 'button') {
+      if (explicitType === 'submit' || propType === 'submit') return true;
+      if (!explicitType && form) return true;
+    }
+    return false;
+  }
+
+  function getFormSensitiveSignal(form) {
+    if (!form || isIgnoredNode(form)) return null;
+
+    const formAttrs = normalizeSensitiveMatchText(
+      [
+        safeGetAttr(form, 'aria-label'),
+        safeGetAttr(form, 'title'),
+        safeGetAttr(form, 'name'),
+        safeGetAttr(form, 'id'),
+        safeGetAttr(form, 'action'),
+      ].join(' ')
+    );
+    if (formAttrs) {
+      const attrMatch = formAttrs.match(SENSITIVE_ACTION_KEYWORD_RE);
+      if (attrMatch) {
+        return {
+          matchedReason: 'High-risk form context ("' + attrMatch[1].toLowerCase() + '")',
+        };
+      }
+      const payAttrMatch = formAttrs.match(SENSITIVE_PAYMENT_FIELD_RE);
+      if (payAttrMatch) {
+        return {
+          matchedReason: 'Sensitive payment form ("' + payAttrMatch[1].toLowerCase() + '")',
+        };
+      }
+    }
+
+    if (typeof form.querySelectorAll === 'function') {
+      try {
+        const fields = form.querySelectorAll('input, textarea, select');
+        for (let i = 0; i < fields.length; i++) {
+          const field = fields[i];
+          if (isIgnoredNode(field)) continue;
+          const paymentMatch = getFieldPaymentSignal(field);
+          if (paymentMatch) {
+            return {
+              matchedReason: 'Form contains payment/card field ("' + paymentMatch.toLowerCase() + '")',
+            };
+          }
+        }
+
+        const headings = form.querySelectorAll('legend, h1, h2, h3, h4, [role="heading"]');
+        for (let i = 0; i < headings.length; i++) {
+          const heading = headings[i];
+          if (isIgnoredNode(heading)) continue;
+          const hText = normalizeSensitiveMatchText(heading.innerText || heading.textContent || '');
+          const hMatch = hText.match(SENSITIVE_ACTION_KEYWORD_RE);
+          if (hMatch) {
+            return {
+              matchedReason: 'High-risk form heading ("' + hMatch[1].toLowerCase() + '")',
+            };
+          }
+        }
+
+        const submits = form.querySelectorAll('button, input[type="submit"], input[type="image"]');
+        for (let i = 0; i < submits.length; i++) {
+          const btn = submits[i];
+          if (isIgnoredNode(btn) || !isSubmitControl(btn, form)) continue;
+          const btnText = normalizeSensitiveMatchText(
+            [
+              btn.innerText || btn.textContent || '',
+              safeGetAttr(btn, 'aria-label'),
+              safeGetAttr(btn, 'title'),
+              btn.value || safeGetAttr(btn, 'value'),
+            ].join(' ')
+          );
+          const bMatch = btnText.match(SENSITIVE_ACTION_KEYWORD_RE);
+          if (bMatch) {
+            return {
+              matchedReason: 'High-risk form submit ("' + bMatch[1].toLowerCase() + '")',
+            };
+          }
+        }
+      } catch {
+        // Ignore form inspection errors
+      }
+    }
+
+    return null;
+  }
+
+  function detectSensitiveAction(toolName, el, args) {
+    if (!el || args?.confirmedSensitiveAction === true) return null;
+
+    const form = el.form || closestAcrossShadow(el, 'form');
+    const targetLabel = getElementReadableLabel(el, args?.agentId || args?.selector || '');
+
+    if (toolName === 'click_element') {
+      const tag = (el.tagName || '').toLowerCase();
+      const inputType = tag === 'input' ? (el.type || safeGetAttr(el, 'type') || 'text').toLowerCase() : '';
+      const isValueControl =
+        tag === 'input' && (inputType === 'submit' || inputType === 'button' || inputType === 'reset');
+      const ownSignals = normalizeSensitiveMatchText(
+        [
+          el.innerText || el.textContent || '',
+          safeGetAttr(el, 'aria-label'),
+          safeGetAttr(el, 'title'),
+          isValueControl ? el.value || safeGetAttr(el, 'value') : '',
+        ].join(' ')
+      );
+
+      const kwMatch = ownSignals.match(SENSITIVE_ACTION_KEYWORD_RE);
+      if (kwMatch) {
+        return {
+          actionSummary: 'Click "' + targetLabel + '"',
+          targetLabel,
+          matchedReason: 'Sensitive action keyword "' + kwMatch[1].toLowerCase() + '"',
+        };
+      }
+
+      if (isSubmitControl(el, form) && form) {
+        const formSignal = getFormSensitiveSignal(form);
+        if (formSignal) {
+          return {
+            actionSummary: 'Submit form via "' + targetLabel + '"',
+            targetLabel,
+            matchedReason: formSignal.matchedReason,
+          };
+        }
+      }
+
+      return null;
+    }
+
+    if (toolName === 'type_text') {
+      const paymentMatch = getFieldPaymentSignal(el);
+      if (paymentMatch) {
+        return {
+          actionSummary: args?.pressEnter
+            ? 'Type and submit payment field "' + targetLabel + '"'
+            : 'Type into payment field "' + targetLabel + '"',
+          targetLabel,
+          matchedReason: 'Sensitive payment/card field "' + paymentMatch.toLowerCase() + '"',
+        };
+      }
+
+      if (args?.pressEnter && form) {
+        const formSignal = getFormSensitiveSignal(form);
+        if (formSignal) {
+          return {
+            actionSummary: 'Submit form via Enter on "' + targetLabel + '"',
+            targetLabel,
+            matchedReason: formSignal.matchedReason,
+          };
+        }
+      }
+    }
+
+    return null;
+  }
+
   async function executeAction(toolName, args, actionGen) {
     const isAborted = () => abortGeneration !== actionGen;
     const abortResult = () => ({ ok: false, aborted: true, error: 'Action aborted by user.' });
@@ -2163,6 +2426,17 @@
             ok: false,
             humanRequired: true,
             reason: 'CAPTCHA or anti-bot element detected. Complete verification manually.',
+          };
+        }
+        const sensitiveCheck = detectSensitiveAction('click_element', el, args);
+        if (sensitiveCheck) {
+          return {
+            ok: false,
+            sensitiveActionRequired: true,
+            actionSummary: sensitiveCheck.actionSummary,
+            targetLabel: sensitiveCheck.targetLabel,
+            matchedReason: sensitiveCheck.matchedReason,
+            url: window.location?.href || '',
           };
         }
         const settled = await scrollIntoViewAndSettle(el, actionGen);
@@ -2217,6 +2491,18 @@
         }
         if (el.readOnly || el.getAttribute('aria-readonly') === 'true') {
           return { ok: false, error: 'Target input is read-only.' };
+        }
+
+        const sensitiveCheck = detectSensitiveAction('type_text', el, args);
+        if (sensitiveCheck) {
+          return {
+            ok: false,
+            sensitiveActionRequired: true,
+            actionSummary: sensitiveCheck.actionSummary,
+            targetLabel: sensitiveCheck.targetLabel,
+            matchedReason: sensitiveCheck.matchedReason,
+            url: window.location?.href || '',
+          };
         }
 
         const settled = await scrollIntoViewAndSettle(el, actionGen);
