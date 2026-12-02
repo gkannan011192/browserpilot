@@ -74,6 +74,21 @@
           />
         </label>
         <div class="settings-section">
+          <div class="settings-section-header">
+            <label for="user-memory-input" class="settings-section-title">Custom Instructions / User Memory</label>
+            <span id="user-memory-count" class="field-counter" aria-live="polite">0 / 2000</span>
+          </div>
+          <textarea
+            id="user-memory-input"
+            rows="3"
+            maxlength="2000"
+            placeholder="Optional preferences, role, or standing instructions (e.g., 'Prefer concise bullet points; use metric units.')"
+          ></textarea>
+          <p id="user-memory-privacy" class="settings-hint">
+            Stored locally in your browser and appended to prompts sent to your configured LLM. Do not enter passwords, API keys, or payment details.
+          </p>
+        </div>
+        <div class="settings-section">
           <div class="settings-section-title">Developer Diagnostics</div>
           <label class="toggle-field">
             <input id="diagnostics-enabled-input" type="checkbox" />

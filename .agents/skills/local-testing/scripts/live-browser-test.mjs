@@ -48,6 +48,10 @@ const CAPTURE_ISSUE19_ARG = process.argv.find((a) => a.startsWith('--capture-iss
 const CAPTURE_ISSUE19_DIR = CAPTURE_ISSUE19_ARG
   ? CAPTURE_ISSUE19_ARG.slice('--capture-issue19-dir='.length)
   : '';
+const CAPTURE_ISSUE14_ARG = process.argv.find((a) => a.startsWith('--capture-issue14-dir='));
+const CAPTURE_ISSUE14_DIR = CAPTURE_ISSUE14_ARG
+  ? CAPTURE_ISSUE14_ARG.slice('--capture-issue14-dir='.length)
+  : '';
 const CAPTURE_SCREENSHOTS = process.argv.includes('--screenshots');
 const SCREENSHOT_DIR = path.join(ROOT, 'docs', 'screenshots', 'multi-tab');
 
@@ -189,6 +193,7 @@ function startFixtureServer() {
     overlayUx: {},
     overlayHolds: {},
     overlayArrived: {},
+    userMemory: {},
   };
 
   const HOME_HTML = `<!doctype html>
@@ -604,6 +609,21 @@ function startFixtureServer() {
       state.overlayUx.scroll = JSON.parse(toolMsgs[4].content);
       return finalMsg(
         'OVERLAY_UX_SUCCESS: verified SVG arrow cursor, scan sweep, extraction highlights, scroll cue, and HUD modes.',
+      );
+    }
+
+    // Scenario O: Local user memory & custom instructions (Issue #14)
+    if (userPrompt.includes('[USER_MEMORY_EMPTY]')) {
+      const sysMsg = msgs.find((m) => m.role === 'system');
+      state.userMemory.emptySystemPrompt = sysMsg?.content || '';
+      return finalMsg('USER_MEMORY_EMPTY_OK: system prompt has no custom instructions block.');
+    }
+
+    if (userPrompt.includes('[USER_MEMORY]')) {
+      const sysMsg = msgs.find((m) => m.role === 'system');
+      state.userMemory.withMemorySystemPrompt = sysMsg?.content || '';
+      return finalMsg(
+        'USER_MEMORY_SUCCESS:\n• Applied saved user preferences from system prompt\n• Concise bullet format active\n• Metric units enabled (22 °C / 10 km)',
       );
     }
 
@@ -1824,7 +1844,148 @@ try {
     assert.equal(postRun.noteValue, 'Verified overlay UX', 'type_text must populate input value');
   });
 
-  // TEST 11: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect
+  // TEST 11: Local user memory & preferences profile (Issue #14)
+  await test('Live Chrome: Issue #14 user memory saves in Settings, persists across reload, and injects into LLM system prompt', async () => {
+    await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
+    await waitFor(
+      () => cdp.eval(pageSession, `document.readyState === 'complete' && document.title === 'BrowserPilot Live Fixture'`),
+      { label: 'home reload for user memory test' },
+    );
+
+    const captureIssue14Frame = async (filename) => {
+      if (!CAPTURE_ISSUE14_DIR) return;
+      fs.mkdirSync(CAPTURE_ISSUE14_DIR, { recursive: true });
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, panelSession);
+      fs.writeFileSync(path.join(CAPTURE_ISSUE14_DIR, filename), Buffer.from(data, 'base64'));
+    };
+
+    await cdp.eval(panelSession, `document.getElementById('clear-chat').click()`);
+
+    // 11a. Open Settings and verify default empty state, counter, and privacy notice
+    await cdp.eval(panelSession, `document.getElementById('toggle-settings').click()`);
+    const initialMemUi = await cdp.eval(
+      panelSession,
+      `(() => {
+        const input = document.getElementById('user-memory-input');
+        const counter = document.getElementById('user-memory-count');
+        const privacy = document.getElementById('user-memory-privacy');
+        input.scrollIntoView({ block: 'center' });
+        return {
+          value: input.value,
+          counterText: counter.textContent,
+          privacyText: privacy?.textContent || '',
+        };
+      })()`,
+    );
+    assert.equal(initialMemUi.value, '', 'User memory textarea must default to empty');
+    assert.equal(initialMemUi.counterText, '0 / 2000', 'Initial user memory counter must read 0 / 2000');
+    assert.ok(
+      /local/i.test(initialMemUi.privacyText) && /password/i.test(initialMemUi.privacyText),
+      `Expected local-only privacy reminder, got: ${initialMemUi.privacyText}`,
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    await captureIssue14Frame('frame-01.png');
+
+    // 11b. Enter custom instructions, verify live counter updates, and save
+    const samplePrefs = 'Always respond in concise bullet points and prefer metric units.';
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        const input = document.getElementById('user-memory-input');
+        input.value = ${JSON.stringify(samplePrefs)};
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.scrollIntoView({ block: 'center' });
+      })()`,
+    );
+    const updatedCounter = await cdp.eval(panelSession, `document.getElementById('user-memory-count').textContent`);
+    assert.equal(updatedCounter, `${samplePrefs.length} / 2000`, 'Live character counter must update on input');
+    await new Promise((r) => setTimeout(r, 120));
+    await captureIssue14Frame('frame-02.png');
+
+    await cdp.eval(panelSession, `document.getElementById('save-settings').click()`);
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('settings-panel').classList.contains('hidden')`),
+      { label: 'settings panel closed after saving user memory' },
+    );
+
+    // 11c. Reload sidepanel and confirm userMemory persisted across reload
+    await cdp.send('Page.reload', {}, panelSession);
+    await waitFor(
+      () =>
+        cdp.eval(
+          panelSession,
+          `document.readyState === 'complete' && document.getElementById('user-memory-input')?.value === ${JSON.stringify(samplePrefs)}`,
+        ),
+      { label: 'reloaded sidepanel persisted userMemory' },
+    );
+
+    // Briefly open Settings to verify persisted UI + counter after reload
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('toggle-settings').click();
+        document.getElementById('user-memory-input').scrollIntoView({ block: 'center' });
+      })()`,
+    );
+    const reloadedCounter = await cdp.eval(panelSession, `document.getElementById('user-memory-count').textContent`);
+    assert.equal(reloadedCounter, `${samplePrefs.length} / 2000`, 'Persisted counter must match saved length after reload');
+    await new Promise((r) => setTimeout(r, 120));
+    await captureIssue14Frame('frame-03.png');
+    await cdp.eval(panelSession, `document.getElementById('toggle-settings').click()`);
+
+    // 11d. Run prompt and confirm outgoing LLM system prompt includes saved userMemory
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[USER_MEMORY] Summarize this page using my preferences';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('USER_MEMORY_SUCCESS')`),
+      { timeoutMs: 12000, label: 'USER_MEMORY_SUCCESS in chat log' },
+    );
+    assert.ok(
+      fixture.state.userMemory.withMemorySystemPrompt?.includes('User Preferences & Custom Instructions') &&
+        fixture.state.userMemory.withMemorySystemPrompt?.includes(samplePrefs),
+      `Expected outgoing system prompt to include saved userMemory, got: ${fixture.state.userMemory.withMemorySystemPrompt}`,
+    );
+    await new Promise((r) => setTimeout(r, 120));
+    await captureIssue14Frame('frame-04.png');
+
+    // 11e. Clear userMemory, save, and confirm outgoing LLM system prompt omits user preferences cleanly
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('toggle-settings').click();
+        const input = document.getElementById('user-memory-input');
+        input.value = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('save-settings').click();
+      })()`,
+    );
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('settings-panel').classList.contains('hidden')`),
+      { label: 'settings panel closed after clearing user memory' },
+    );
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('prompt-input').value = '[USER_MEMORY_EMPTY] Summarize without custom instructions';
+        document.getElementById('composer').requestSubmit();
+      })()`,
+    );
+    await waitFor(
+      () => cdp.eval(panelSession, `document.getElementById('chat-log').textContent.includes('USER_MEMORY_EMPTY_OK')`),
+      { timeoutMs: 12000, label: 'USER_MEMORY_EMPTY_OK in chat log' },
+    );
+    assert.ok(
+      !fixture.state.userMemory.emptySystemPrompt?.includes('User Preferences & Custom Instructions'),
+      `Empty userMemory must omit preferences block from system prompt, got: ${fixture.state.userMemory.emptySystemPrompt}`,
+    );
+  });
+
+  // TEST 12: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect
   await test('Live Chrome: closing panel mid-run clears overlays on ALL pinned tabs via BROWSERPILOT_PIN_TABS', async () => {
     await cdp.send('Page.navigate', { url: fixture.baseUrl + '/' }, pageSession);
     await waitFor(
