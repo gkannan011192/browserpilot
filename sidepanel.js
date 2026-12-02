@@ -221,6 +221,7 @@ const els = {
   baseUrlInput: document.getElementById('baseurl-input'),
   keyField: document.getElementById('key-field'),
   apiKeyInput: document.getElementById('apikey-input'),
+  blockedDomainsInput: document.getElementById('blocked-domains-input'),
   diagnosticsEnabledInput: document.getElementById('diagnostics-enabled-input'),
   diagnosticsLocalhostField: document.getElementById('diagnostics-localhost-field'),
   diagnosticsLocalhostInput: document.getElementById('diagnostics-localhost-input'),
@@ -229,6 +230,7 @@ const els = {
   toggleSettings: document.getElementById('toggle-settings'),
   settingsPanel: document.getElementById('settings-panel'),
   providerSummary: document.getElementById('provider-summary'),
+  tabBar: document.getElementById('tab-bar'),
   activeTabTitle: document.getElementById('active-tab-title'),
   tokenUsage: document.getElementById('token-usage'),
   chatLog: document.getElementById('chat-log'),
@@ -254,6 +256,7 @@ function createDefaultConfig() {
     configVersion: CONFIG_VERSION,
     provider: 'gemini',
     providers,
+    blockedDomains: [],
     developerDiagnostics: {
       enabled: false,
       localhostOnly: true,
@@ -281,6 +284,112 @@ function providerSupportsKey(p) {
 function isLocalhostHostname(hostname) {
   const h = (hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
   return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.localhost');
+}
+
+const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+const IPV6_HOST_RE = /^[0-9a-f:]+$/i;
+
+function normalizeDomainPattern(rawEntry) {
+  if (typeof rawEntry !== 'string') return '';
+  let entry = rawEntry.trim().toLowerCase();
+  if (!entry || entry.startsWith('#')) return '';
+
+  entry = entry.replace(/^https?:\/\//i, '');
+  entry = entry.split(/[/?#]/)[0];
+
+  const isWildcard = entry.startsWith('*.');
+  if (isWildcard) {
+    entry = entry.slice(2);
+  }
+
+  if (entry.startsWith('[')) {
+    const closeIdx = entry.indexOf(']');
+    if (closeIdx === -1) return '';
+    entry = entry.slice(1, closeIdx);
+  } else {
+    entry = entry.replace(/:\d+$/, '');
+  }
+
+  entry = entry.replace(/\.+$/, '');
+  if (!entry || entry.includes('*') || /\s/.test(entry)) return '';
+
+  if (entry.includes(':')) {
+    if (isWildcard || !IPV6_HOST_RE.test(entry)) return '';
+    return entry;
+  }
+
+  const labels = entry.split('.');
+  if (labels.some((label) => !label || !DOMAIN_LABEL_RE.test(label))) {
+    return '';
+  }
+
+  return isWildcard ? '*.' + entry : entry;
+}
+
+function parseBlockedDomains(input) {
+  const rawList = Array.isArray(input)
+    ? input
+    : typeof input === 'string'
+      ? input.split(/\r?\n/)
+      : [];
+  const seen = new Set();
+  const patterns = [];
+  for (const item of rawList) {
+    const normalized = normalizeDomainPattern(item);
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      patterns.push(normalized);
+    }
+  }
+  return patterns;
+}
+
+function findMatchingBlockedDomain(url, blockedDomains) {
+  if (!url || typeof url !== 'string') return null;
+  const patterns = parseBlockedDomains(blockedDomains);
+  if (!patterns.length) return null;
+
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!hostname) return null;
+
+  for (const pattern of patterns) {
+    if (pattern.startsWith('*.')) {
+      const base = pattern.slice(2);
+      if (hostname === base || hostname.endsWith('.' + base)) {
+        return { hostname, pattern };
+      }
+    } else if (hostname === pattern) {
+      return { hostname, pattern };
+    }
+  }
+  return null;
+}
+
+function isUrlBlocked(url, blockedDomains) {
+  return Boolean(findMatchingBlockedDomain(url, blockedDomains));
+}
+
+function formatBlockedDomainError(url, blockedDomains) {
+  const match = findMatchingBlockedDomain(url, blockedDomains);
+  if (match) {
+    return (
+      'Blocked by Privacy Fence: "' +
+      match.hostname +
+      '" matches blocked domain "' +
+      match.pattern +
+      '". Remove it from Blocked Domains in Settings to allow BrowserPilot on this site.'
+    );
+  }
+  return 'Blocked by Privacy Fence: this domain is in your Blocked Domains list in Settings.';
 }
 
 function isDiagnosticsAllowedForUrl(url, diagConfig) {
@@ -378,6 +487,10 @@ function normalizeAndMigrateConfig(raw) {
     };
   }
 
+  if (Array.isArray(raw.blockedDomains) || typeof raw.blockedDomains === 'string') {
+    next.blockedDomains = parseBlockedDomains(raw.blockedDomains);
+  }
+
   return { config: next, needsPersist };
 }
 
@@ -391,6 +504,7 @@ function getActiveRunConfig() {
     model: (pCfg.model || '').trim(),
     baseUrl: (pCfg.baseUrl || def.baseUrl || '').trim(),
     apiKey: providerSupportsKey(provider) ? (pCfg.apiKey || '').trim() : '',
+    blockedDomains: Object.freeze(parseBlockedDomains(config.blockedDomains)),
     developerDiagnostics: Object.freeze({
       enabled: Boolean(diag.enabled),
       localhostOnly: diag.localhostOnly !== false,
@@ -513,6 +627,10 @@ function renderSettingsForm(providerKey, syncDiagnostics = true) {
     syncDiagnosticsToggleState();
   }
 
+  if (syncDiagnostics && els.blockedDomainsInput) {
+    els.blockedDomainsInput.value = parseBlockedDomains(config.blockedDomains).join('\n');
+  }
+
   setSettingsNotice('');
   updateDraftNotice();
 }
@@ -538,6 +656,7 @@ async function loadConfig() {
   }
   renderSettingsForm(config.provider);
   syncHeaderSummary();
+  refreshTabBanner();
 }
 
 const configReady = loadConfig();
@@ -555,18 +674,27 @@ function isRestrictedTabUrl(url) {
   return !url || RESTRICTED_URL_RE.test(url);
 }
 
+function renderActiveTabBanner(title, url) {
+  const blocked = Boolean(url) && isUrlBlocked(url, config.blockedDomains);
+  const label = (title || 'Tab') + ' — ' + (url || '');
+  els.activeTabTitle.textContent = blocked ? '[Blocked] ' + label : label;
+  els.tabBar?.classList.toggle('blocked', blocked);
+}
+
 async function refreshTabBanner() {
   if (activeRunBannerText) {
     els.activeTabTitle.textContent = activeRunBannerText;
+    els.tabBar?.classList.remove('blocked');
     return;
   }
   try {
     const res = await ext.runtime.sendMessage({ type: 'BROWSERPILOT_GET_ACTIVE_TAB' });
     if (res && typeof res === 'object') {
       if (res.ok && res.tab) {
-        els.activeTabTitle.textContent = (res.tab.title || 'Tab') + ' — ' + (res.tab.url || '');
+        renderActiveTabBanner(res.tab.title, res.tab.url);
       } else {
         els.activeTabTitle.textContent = 'No active web tab';
+        els.tabBar?.classList.remove('blocked');
       }
       return;
     }
@@ -580,9 +708,10 @@ async function refreshTabBanner() {
       tab = normal.find((t) => !isRestrictedTabUrl(t?.url));
     }
     if (tab) {
-      els.activeTabTitle.textContent = (tab.title || 'Tab') + ' — ' + (tab.url || '');
+      renderActiveTabBanner(tab.title, tab.url);
     } else {
       els.activeTabTitle.textContent = 'No active web tab';
+      els.tabBar?.classList.remove('blocked');
     }
   } catch {}
 }
@@ -638,6 +767,9 @@ els.saveSettings.addEventListener('click', () => {
 
   config.provider = p;
   config.providers[p] = { model, baseUrl, apiKey };
+  if (els.blockedDomainsInput) {
+    config.blockedDomains = parseBlockedDomains(els.blockedDomainsInput.value);
+  }
   config.developerDiagnostics = {
     enabled: Boolean(els.diagnosticsEnabledInput?.checked),
     localhostOnly:
@@ -647,6 +779,7 @@ els.saveSettings.addEventListener('click', () => {
   };
   Promise.resolve(ext.storage?.local?.set({ browserpilotConfig: config })).catch(() => {});
   syncHeaderSummary();
+  refreshTabBanner();
   setSettingsNotice('');
   setSettingsOpen(false);
 });
@@ -717,6 +850,7 @@ function buildRunContext(runState) {
     ownedTabIds: Array.from(runState.ownedTabIds),
     allowedTabIds: Array.from(runState.allowedTabIds),
     diagnostics: runState.diagnostics || { enabled: false, localhostOnly: true },
+    blockedDomains: Array.isArray(runState.blockedDomains) ? runState.blockedDomains : [],
   };
 }
 
@@ -837,6 +971,9 @@ function setTabOperating(active, actionText, tabId, options = null) {
     }
     if (active && options?.resetDiagnostics === true) {
       payload.resetDiagnostics = true;
+    }
+    if (active && Array.isArray(options?.blockedDomains) && options.blockedDomains.length > 0) {
+      payload.blockedDomains = options.blockedDomains;
     }
     return Promise.resolve(ext.runtime?.sendMessage?.(payload)).catch(() => {});
   } catch {
@@ -1071,8 +1208,69 @@ async function executeToolWithHITL(toolName, args, runState) {
 
   stepLines.push('-> ' + toolName + ' ' + JSON.stringify(safeArgs));
   updateStepsView(view, stepLines);
+
+  const blockedDomains = runState.blockedDomains || [];
+  const isTabMgmtTool =
+    toolName === 'list_tabs' ||
+    toolName === 'open_tab' ||
+    toolName === 'switch_tab' ||
+    toolName === 'close_tab';
+
+  if (
+    !isTabMgmtTool &&
+    toolName !== 'navigate_tab' &&
+    runState.currentTabUrl &&
+    isUrlBlocked(runState.currentTabUrl, blockedDomains)
+  ) {
+    return {
+      result: {
+        ok: false,
+        blocked: true,
+        error: formatBlockedDomainError(runState.currentTabUrl, blockedDomains),
+      },
+      paused,
+    };
+  }
+
+  if (toolName === 'navigate_tab' || toolName === 'open_tab') {
+    const targetParsed = resolvePotentialNavigationUrl(safeArgs.url, runState.currentTabUrl);
+    if (targetParsed && isUrlBlocked(targetParsed.href, blockedDomains)) {
+      return {
+        result: {
+          ok: false,
+          blocked: true,
+          error: formatBlockedDomainError(targetParsed.href, blockedDomains),
+        },
+        paused,
+      };
+    }
+  }
+
+  if (toolName === 'switch_tab') {
+    const requestedTabId = safeArgs.tabId;
+    if (typeof requestedTabId !== 'number' || !Number.isInteger(requestedTabId) || requestedTabId < 0) {
+      return {
+        result: { ok: false, error: 'Invalid tabId.' },
+        paused,
+      };
+    }
+    const metaCheck = await resolveTabMetadataForPrompt(requestedTabId, runState);
+    throwIfAborted(signal);
+    if (metaCheck.url && isUrlBlocked(metaCheck.url, blockedDomains)) {
+      return {
+        result: {
+          ok: false,
+          blocked: true,
+          error: formatBlockedDomainError(metaCheck.url, blockedDomains),
+        },
+        paused,
+      };
+    }
+  }
+
   setTabOperating(true, 'Running ' + toolName + '...', runState.targetTabId, {
     diagnostics: runState.diagnostics,
+    blockedDomains,
     mode: getToolOverlayMode(toolName),
   });
 
@@ -1934,6 +2132,7 @@ async function runAgent(promptText) {
     dismissedChallengeTextKeys: new Set(),
     tokenUsage: createTokenUsageState(),
     diagnostics: runConfig.developerDiagnostics || { enabled: false, localhostOnly: true },
+    blockedDomains: Array.from(runConfig.blockedDomains || []),
   };
 
   renderTokenUsage(runState.tokenUsage);
@@ -1985,6 +2184,11 @@ async function runAgent(promptText) {
       throw new Error(tabRes?.error || 'No active web tab available to automate.');
     }
 
+    const activeUrl = tabRes.tab.url || '';
+    if (isUrlBlocked(activeUrl, runState.blockedDomains)) {
+      throw new Error(formatBlockedDomainError(activeUrl, runState.blockedDomains));
+    }
+
     const rootTabId = tabRes.tab.id;
     activeTargetTabId = rootTabId;
     runState.rootTabId = rootTabId;
@@ -2029,12 +2233,16 @@ async function runAgent(promptText) {
     if (runState.diagnostics?.enabled) {
       await setTabOperating(true, 'Inspecting tab...', runState.targetTabId, {
         diagnostics: runState.diagnostics,
+        blockedDomains: runState.blockedDomains,
         resetDiagnostics: true,
         mode: 'reading',
       });
       throwIfAborted(signal);
     } else {
-      setTabOperating(true, 'Inspecting tab...', runState.targetTabId, { mode: 'reading' });
+      setTabOperating(true, 'Inspecting tab...', runState.targetTabId, {
+        blockedDomains: runState.blockedDomains,
+        mode: 'reading',
+      });
     }
 
     const activeTools = getActiveTools(runConfig);

@@ -2107,6 +2107,341 @@ await check('Issue #19 VM tests (SVG arrow cursor, scan sweep, extraction feedba
   );
 });
 
+// 11. Issue #8 VM tests: Domain blocklist & privacy fence (parsing, matching, background & sidepanel enforcement)
+await check('Issue #8 VM tests (domain matching, list_tabs filter, switch/navigate/open/inject refusal & run-start block)', async () => {
+  const bgSource = readRepoFile('background.js');
+  const sidepanelSource = readRepoFile('sidepanel.js');
+
+  // --- Part A: background.js VM harness ---
+  const bgSpy = {
+    sendMessageCalls: [],
+    executeScriptCalls: [],
+    tabsUpdateCalls: [],
+    tabsCreateCalls: [],
+  };
+  let bgOnMessage = null;
+  let storedConfig = {
+    blockedDomains: ['mail.google.com', '*.bank.com'],
+  };
+
+  const bgTabs = new Map([
+    [10, { id: 10, url: 'https://docs.example.com/guide', title: 'Allowed Docs', windowId: 1, index: 0, active: true }],
+    [11, { id: 11, url: 'https://mail.google.com/mail/u/0/', title: 'Inbox', windowId: 1, index: 1, active: false }],
+    [12, { id: 12, url: 'https://portal.us.bank.com/accounts', title: 'My Bank', windowId: 1, index: 2, active: false }],
+    [13, { id: 13, url: 'https://notbank.com/info', title: 'Not Bank', windowId: 1, index: 3, active: false }],
+  ]);
+
+  const bgExt = {
+    runtime: {
+      id: 'ext-issue8-id',
+      getURL: (p) => `chrome-extension://ext-issue8-id/${p}`,
+      onInstalled: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { bgOnMessage = fn; } },
+      onConnect: { addListener: () => {} },
+    },
+    action: { onClicked: { addListener: () => {} } },
+    storage: {
+      local: {
+        get: async () => ({ browserpilotConfig: storedConfig }),
+        set: async (obj) => { if (obj?.browserpilotConfig) storedConfig = obj.browserpilotConfig; },
+      },
+    },
+    windows: {
+      WINDOW_ID_NONE: -1,
+      onFocusChanged: { addListener: () => {} },
+      onRemoved: { addListener: () => {} },
+      get: async (id) => ({ id: id ?? 1, type: 'normal' }),
+    },
+    tabs: {
+      onUpdated: { addListener: () => {}, removeListener: () => {} },
+      onRemoved: { addListener: () => {}, removeListener: () => {} },
+      get: async (id) => {
+        const t = bgTabs.get(id);
+        if (!t) throw new Error(`No tab with id: ${id}`);
+        return { ...t };
+      },
+      query: async (q = {}) => {
+        let list = [...bgTabs.values()];
+        if (typeof q.windowId === 'number') list = list.filter((t) => t.windowId === q.windowId);
+        if (typeof q.active === 'boolean') list = list.filter((t) => t.active === q.active);
+        return list.map((t) => ({ ...t }));
+      },
+      create: async (props) => {
+        bgSpy.tabsCreateCalls.push(props);
+        return { id: 99, url: props.url, title: 'Created', windowId: 1, index: 4, active: Boolean(props.active) };
+      },
+      update: async (id, props) => {
+        bgSpy.tabsUpdateCalls.push({ id, props });
+        const t = bgTabs.get(id);
+        if (t && props.url) t.url = props.url;
+        return { ...t };
+      },
+      remove: async () => {},
+      sendMessage: async (tabId, msg) => {
+        bgSpy.sendMessageCalls.push({ tabId, msg });
+        return { ok: true };
+      },
+    },
+    scripting: {
+      executeScript: async (opts) => {
+        bgSpy.executeScriptCalls.push(opts);
+        return [];
+      },
+    },
+    permissions: { contains: async () => true },
+  };
+
+  const bgSandbox = {
+    globalThis: {},
+    chrome: bgExt,
+    URL,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Number,
+    Error,
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+  };
+  bgSandbox.globalThis = bgSandbox;
+  vm.runInNewContext(bgSource, bgSandbox, { filename: 'background.js' });
+  assert.ok(bgOnMessage, 'background.js onMessage listener did not register');
+
+  const callBg = (msg) =>
+    new Promise((resolve) => {
+      const ret = bgOnMessage(msg, { id: 'ext-issue8-id' }, resolve);
+      assert.equal(ret, true, `Expected async response for ${msg.type}`);
+    });
+
+  // 1. Domain parsing & matching unit assertions (background.js)
+  const parsedBg = bgSandbox.parseBlockedDomains(
+    'Mail.Google.com\n  *.BANK.com  \n\n# comment\nmail.google.com\nhttps://Secret.Org:8443/path?a=1\n*\n*.*\n*.\nfoo.*.com\nbank.*\ninvalid host\n',
+  );
+  assert.deepEqual(Array.from(parsedBg), ['mail.google.com', '*.bank.com', 'secret.org']);
+
+  // Exact match & case insensitivity
+  assert.equal(bgSandbox.isUrlBlocked('https://mail.google.com/mail/u/0/', parsedBg), true);
+  assert.equal(bgSandbox.isUrlBlocked('https://MAIL.GOOGLE.COM/inbox', parsedBg), true);
+  assert.equal(bgSandbox.isUrlBlocked('https://google.com/', parsedBg), false);
+  assert.equal(bgSandbox.isUrlBlocked('https://sub.mail.google.com/', parsedBg), false);
+  assert.equal(bgSandbox.isUrlBlocked('https://evilmail.google.com/', parsedBg), false);
+
+  // Wildcard & subdomain handling
+  assert.equal(bgSandbox.isUrlBlocked('https://bank.com/', parsedBg), true);
+  assert.equal(bgSandbox.isUrlBlocked('https://www.bank.com/login', parsedBg), true);
+  assert.equal(bgSandbox.isUrlBlocked('https://portal.us.BANK.com/accounts', parsedBg), true);
+  assert.equal(bgSandbox.isUrlBlocked('https://notbank.com/', parsedBg), false);
+  assert.equal(bgSandbox.isUrlBlocked('https://bank.com.evil.org/', parsedBg), false);
+  assert.equal(bgSandbox.isUrlBlocked('chrome://extensions', ['extensions']), false);
+
+  // 2. list_tabs filters out blocked tabs
+  const listRes = await callBg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 10,
+    toolName: 'list_tabs',
+    args: {},
+    runContext: { rootTabId: 10, targetTabId: 10, ownedTabIds: [], allowedTabIds: [10], blockedDomains: ['mail.google.com', '*.bank.com'] },
+  });
+  assert.equal(listRes.ok, true);
+  assert.deepEqual(
+    Array.from(listRes.tabs, (t) => t.tabId),
+    [10, 13],
+    `list_tabs must exclude blocked tabs 11 and 12; got ${JSON.stringify(listRes.tabs)}`,
+  );
+
+  // 3. switch_tab rejects blocked tabs before any tabs.update
+  const switchBlocked = await callBg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 10,
+    toolName: 'switch_tab',
+    args: { tabId: 12, focus: true },
+    runContext: { rootTabId: 10, targetTabId: 10, ownedTabIds: [], allowedTabIds: [10], blockedDomains: ['mail.google.com', '*.bank.com'] },
+  });
+  assert.equal(switchBlocked.ok, false);
+  assert.equal(switchBlocked.blocked, true);
+  assert.equal(bgSpy.tabsUpdateCalls.length, 0, 'switch_tab must not call tabs.update on blocked tab');
+
+  // 4. navigate_tab rejects blocked origins before any tabs.update
+  const navBlocked = await callBg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 10,
+    toolName: 'navigate_tab',
+    args: { url: 'https://login.bank.com/auth' },
+    runContext: { rootTabId: 10, targetTabId: 10, ownedTabIds: [], allowedTabIds: [10], blockedDomains: ['mail.google.com', '*.bank.com'] },
+  });
+  assert.equal(navBlocked.ok, false);
+  assert.equal(navBlocked.blocked, true);
+  assert.equal(bgSpy.tabsUpdateCalls.length, 0, 'navigate_tab must not call tabs.update for blocked origin');
+
+  // 5. open_tab rejects blocked origins before any tabs.create
+  const openBlocked = await callBg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 10,
+    toolName: 'open_tab',
+    args: { url: 'https://MAIL.GOOGLE.COM/mail' },
+    runContext: { rootTabId: 10, targetTabId: 10, ownedTabIds: [], allowedTabIds: [10], blockedDomains: ['mail.google.com', '*.bank.com'] },
+  });
+  assert.equal(openBlocked.ok, false);
+  assert.equal(openBlocked.blocked, true);
+  assert.equal(bgSpy.tabsCreateCalls.length, 0, 'open_tab must not call tabs.create for blocked origin');
+
+  // 6. ensureContentScript & BROWSERPILOT_SET_OPERATING refuse blocked origins without injecting or messaging
+  let ensureThrew = false;
+  try {
+    await bgSandbox.ensureContentScript(11, 'https://mail.google.com/mail/u/0/');
+  } catch (err) {
+    ensureThrew = /Privacy Fence|blocked/i.test(String(err?.message || err));
+  }
+  assert.equal(ensureThrew, true, 'ensureContentScript must reject blocked origin');
+
+  const opBlocked = await callBg({
+    type: 'BROWSERPILOT_SET_OPERATING',
+    tabId: 12,
+    active: true,
+    actionText: 'Inspecting...',
+  });
+  assert.equal(opBlocked.ok, false);
+  assert.equal(opBlocked.blocked, true);
+
+  const domBlocked = await callBg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 11,
+    toolName: 'get_page_context',
+    args: { includeText: true },
+    runContext: { rootTabId: 11, targetTabId: 11, ownedTabIds: [], allowedTabIds: [11] },
+  });
+  assert.equal(domBlocked.ok, false);
+  assert.equal(domBlocked.blocked, true);
+  assert.equal(bgSpy.sendMessageCalls.length, 0, 'Must never sendMessage to blocked tab');
+  assert.equal(bgSpy.executeScriptCalls.length, 0, 'Must never executeScript on blocked tab');
+
+  // --- Part B: sidepanel.js VM harness (parity + run-start block) ---
+  class FakeClassList {
+    constructor(initial = []) { this._set = new Set(initial); }
+    add(...c) { for (const x of c) this._set.add(x); }
+    remove(...c) { for (const x of c) this._set.delete(x); }
+    contains(c) { return this._set.has(c); }
+    toggle(c, force) {
+      if (force === undefined) { if (this._set.has(c)) this._set.delete(c); else this._set.add(c); }
+      else if (force) this._set.add(c);
+      else this._set.delete(c);
+    }
+  }
+  class FakeEl {
+    constructor(id = '') {
+      this.id = id;
+      this.value = '';
+      this.textContent = '';
+      this.title = '';
+      this.disabled = false;
+      this.checked = false;
+      this.scrollTop = 0;
+      this.scrollHeight = 0;
+      this.children = [];
+      this.classList = new FakeClassList();
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    setAttribute() {}
+    removeAttribute() {}
+    querySelector() { return null; }
+    appendChild(c) { this.children.push(c); return c; }
+  }
+  const spDom = new Map();
+  const getSpEl = (id) => {
+    if (!spDom.has(id)) spDom.set(id, new FakeEl(id));
+    return spDom.get(id);
+  };
+  let fetchCalled = false;
+  const runtimeMessages = [];
+  const spSandbox = {
+    globalThis: {},
+    window: null,
+    document: {
+      getElementById: (id) => getSpEl(id),
+      createElement: (tag) => new FakeEl(tag),
+      querySelector: () => null,
+    },
+    chrome: {
+      storage: {
+        local: {
+          get: async () => ({
+            browserpilotConfig: {
+              configVersion: 2,
+              provider: 'openai',
+              providers: { openai: { model: 'gpt-4.1', baseUrl: 'https://api.openai.com/v1/chat/completions', apiKey: 'sk-test' } },
+              blockedDomains: ['mail.google.com', '*.bank.com'],
+            },
+          }),
+          set: async () => {},
+        },
+      },
+      runtime: {
+        connect: () => ({ postMessage: () => {}, disconnect: () => {}, onDisconnect: { addListener: () => {} } }),
+        sendMessage: async (msg) => {
+          runtimeMessages.push(msg);
+          if (msg?.type === 'BROWSERPILOT_GET_ACTIVE_TAB') {
+            return { ok: true, tab: { id: 12, title: 'My Bank', url: 'https://portal.bank.com/accounts' } };
+          }
+          return { ok: true };
+        },
+        onMessage: { addListener: () => {} },
+      },
+      tabs: {
+        onActivated: { addListener: () => {} },
+        onUpdated: { addListener: () => {} },
+        query: async () => [],
+      },
+      windows: { WINDOW_ID_NONE: -1, onFocusChanged: { addListener: () => {} } },
+    },
+    fetch: async () => { fetchCalled = true; throw new Error('fetch should not be called on blocked tab'); },
+    URL,
+    AbortController,
+    DOMException,
+    Event,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Object,
+    Number,
+    Error,
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+  };
+  spSandbox.globalThis = spSandbox;
+  spSandbox.window = { addEventListener: () => {} };
+  vm.runInNewContext(sidepanelSource, spSandbox, { filename: 'sidepanel.js' });
+  await spSandbox.configReady;
+
+  // Parity check between sidepanel.js and background.js
+  assert.deepEqual(
+    Array.from(spSandbox.parseBlockedDomains('Mail.Google.com\n*.BANK.com\n*\n')),
+    ['mail.google.com', '*.bank.com'],
+  );
+  assert.equal(spSandbox.isUrlBlocked('https://portal.bank.com/accounts', ['mail.google.com', '*.bank.com']), true);
+  assert.equal(spSandbox.isUrlBlocked('https://notbank.com/', ['mail.google.com', '*.bank.com']), false);
+
+  // Run-start block on blocked active tab
+  runtimeMessages.length = 0;
+  await spSandbox.runAgent('Summarize my bank balance');
+  assert.equal(fetchCalled, false, 'runAgent must never call LLM fetch when active tab is blocked');
+  assert.equal(
+    runtimeMessages.some((m) => m?.type === 'BROWSERPILOT_SET_OPERATING'),
+    false,
+    'runAgent must never send BROWSERPILOT_SET_OPERATING when active tab is blocked',
+  );
+  const chatLog = getSpEl('chat-log');
+  const assistantText = chatLog.children.map((m) => m.children.map((c) => c.textContent).join(' ')).join('\n');
+  assert.ok(
+    /Blocked by Privacy Fence/i.test(assistantText) && assistantText.includes('*.bank.com'),
+    `Expected clear Privacy Fence error in chat log, got: ${assistantText}`,
+  );
+});
+
 const failedCount = results.filter((r) => !r.ok).length;
 console.log(`\nSummary: ${results.length - failedCount}/${results.length} checks passed.`);
 if (failedCount > 0) process.exit(1);
