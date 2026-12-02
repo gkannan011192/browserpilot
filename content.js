@@ -77,6 +77,35 @@
     /\b(verify you are human|please verify you are a human|complete the captcha|i am not a robot|i'm not a robot)\b/i;
 
   const VALID_SCROLL_DIRECTIONS = new Set(['up', 'down', 'top', 'bottom']);
+  const VALID_WAIT_STATES = new Set(['visible', 'attached', 'hidden', 'detached']);
+  const KEY_INFO_MAP = {
+    Enter: { key: 'Enter', code: 'Enter', keyCode: 13 },
+    Escape: { key: 'Escape', code: 'Escape', keyCode: 27 },
+    Esc: { key: 'Escape', code: 'Escape', keyCode: 27 },
+    Tab: { key: 'Tab', code: 'Tab', keyCode: 9 },
+    Backspace: { key: 'Backspace', code: 'Backspace', keyCode: 8 },
+    Delete: { key: 'Delete', code: 'Delete', keyCode: 46 },
+    ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 },
+    ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 },
+    ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 },
+    ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 },
+    Home: { key: 'Home', code: 'Home', keyCode: 36 },
+    End: { key: 'End', code: 'End', keyCode: 35 },
+    PageUp: { key: 'PageUp', code: 'PageUp', keyCode: 33 },
+    PageDown: { key: 'PageDown', code: 'PageDown', keyCode: 34 },
+    Space: { key: ' ', code: 'Space', keyCode: 32 },
+    ' ': { key: ' ', code: 'Space', keyCode: 32 },
+  };
+  const MODIFIER_ALIASES = {
+    ctrl: 'ctrl',
+    control: 'ctrl',
+    meta: 'meta',
+    cmd: 'meta',
+    command: 'meta',
+    shift: 'shift',
+    alt: 'alt',
+    option: 'alt',
+  };
   const NON_TEXT_INPUT_TYPES = new Set([
     'checkbox',
     'radio',
@@ -89,7 +118,12 @@
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const MAX_EXTRACT_HIGHLIGHTS = 25;
-  const READING_TOOLS = new Set(['get_page_context', 'extract_data', 'get_page_diagnostics']);
+  const READING_TOOLS = new Set([
+    'get_page_context',
+    'extract_data',
+    'get_page_diagnostics',
+    'wait_for_selector',
+  ]);
 
   let overlayHost = null;
   let overlayShadow = null;
@@ -2137,6 +2171,261 @@
     }
   }
 
+  function normalizeModifiers(rawModifiers) {
+    const flags = { ctrlKey: false, metaKey: false, shiftKey: false, altKey: false };
+    const active = new Set();
+    if (rawModifiers === undefined || rawModifiers === null) {
+      return { ok: true, flags, list: [] };
+    }
+    if (Array.isArray(rawModifiers)) {
+      for (let i = 0; i < rawModifiers.length; i++) {
+        const token = String(rawModifiers[i] || '').trim().toLowerCase();
+        if (!token) continue;
+        const canonical = MODIFIER_ALIASES[token];
+        if (!canonical) {
+          return {
+            ok: false,
+            error: 'Invalid modifier "' + rawModifiers[i] + '". Use ctrl, meta, shift, or alt.',
+          };
+        }
+        active.add(canonical);
+      }
+    } else if (typeof rawModifiers === 'object') {
+      for (const [k, v] of Object.entries(rawModifiers)) {
+        if (!v) continue;
+        const canonical = MODIFIER_ALIASES[String(k || '').trim().toLowerCase()];
+        if (!canonical) {
+          return {
+            ok: false,
+            error: 'Invalid modifier "' + k + '". Use ctrl, meta, shift, or alt.',
+          };
+        }
+        active.add(canonical);
+      }
+    } else {
+      return {
+        ok: false,
+        error: 'modifiers must be an array of strings (ctrl, meta, shift, alt).',
+      };
+    }
+
+    flags.ctrlKey = active.has('ctrl');
+    flags.metaKey = active.has('meta');
+    flags.shiftKey = active.has('shift');
+    flags.altKey = active.has('alt');
+    return { ok: true, flags, list: Array.from(active) };
+  }
+
+  function buildKeyboardEventInit(rawKey, modFlags) {
+    const trimmed = rawKey === ' ' ? ' ' : String(rawKey).trim();
+    const mapped = KEY_INFO_MAP[trimmed];
+    let key = mapped ? mapped.key : trimmed;
+    let code = mapped ? mapped.code : trimmed;
+    let keyCode = mapped ? mapped.keyCode : 0;
+
+    if (!mapped && trimmed.length === 1) {
+      if (/^[a-zA-Z]$/.test(trimmed)) {
+        code = 'Key' + trimmed.toUpperCase();
+        keyCode = trimmed.toUpperCase().charCodeAt(0);
+      } else if (/^[0-9]$/.test(trimmed)) {
+        code = 'Digit' + trimmed;
+        keyCode = trimmed.charCodeAt(0);
+      } else {
+        keyCode = trimmed.charCodeAt(0);
+      }
+    }
+
+    return {
+      key,
+      code,
+      keyCode,
+      which: keyCode,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      ctrlKey: Boolean(modFlags.ctrlKey),
+      metaKey: Boolean(modFlags.metaKey),
+      shiftKey: Boolean(modFlags.shiftKey),
+      altKey: Boolean(modFlags.altKey),
+    };
+  }
+
+  function dispatchHoverSequence(el) {
+    const rect = el.getBoundingClientRect();
+    const clientX = Math.round(rect.left + rect.width * 0.5);
+    const clientY = Math.round(rect.top + rect.height * 0.5);
+    const baseInit = {
+      composed: true,
+      view: window,
+      clientX,
+      clientY,
+      buttons: 0,
+    };
+    const bubbleInit = { ...baseInit, bubbles: true, cancelable: true };
+    const nonBubbleInit = { ...baseInit, bubbles: false, cancelable: false };
+
+    if (typeof PointerEvent === 'function') {
+      const ptrMeta = { pointerId: 1, isPrimary: true, pointerType: 'mouse' };
+      el.dispatchEvent(new PointerEvent('pointerover', { ...bubbleInit, ...ptrMeta }));
+      el.dispatchEvent(new PointerEvent('pointerenter', { ...nonBubbleInit, ...ptrMeta }));
+    }
+    if (typeof MouseEvent === 'function') {
+      el.dispatchEvent(new MouseEvent('mouseover', bubbleInit));
+      el.dispatchEvent(new MouseEvent('mouseenter', nonBubbleInit));
+      el.dispatchEvent(new MouseEvent('mousemove', bubbleInit));
+    }
+  }
+
+  function evaluateWaitCondition(selector, textLower, state) {
+    if (selector) {
+      const allMatches = queryAllDeep(selector);
+      const matches = [];
+      for (let i = 0; i < allMatches.length; i++) {
+        const node = allMatches[i];
+        if (isIgnoredNode(node) || isCaptchaElement(node)) continue;
+        if (textLower) {
+          const content = String(node.innerText || node.textContent || '').toLowerCase();
+          if (!content.includes(textLower)) continue;
+        }
+        matches.push(node);
+      }
+      if (state === 'attached') return matches.length > 0;
+      if (state === 'visible') return matches.some((n) => isVisible(n));
+      if (state === 'detached') return matches.length === 0;
+      if (state === 'hidden') return matches.length === 0 || matches.every((n) => !isVisible(n));
+      return false;
+    }
+
+    const bodyText =
+      state === 'attached' || state === 'detached'
+        ? String(document.body?.textContent || '').toLowerCase()
+        : String(document.body?.innerText || document.body?.textContent || '').toLowerCase();
+    const hasText = bodyText.includes(textLower);
+    if (state === 'visible' || state === 'attached') return hasText;
+    return !hasText;
+  }
+
+  function waitForSelectorCondition(selector, text, state, timeoutMs, expectedGen) {
+    if (abortGeneration !== expectedGen) {
+      return Promise.resolve({ ok: false, aborted: true, error: 'Action aborted by user.' });
+    }
+    const textLower = text ? text.toLowerCase() : '';
+    const startTime = Date.now();
+
+    if (evaluateWaitCondition(selector, textLower, state)) {
+      return Promise.resolve({
+        ok: true,
+        matched: true,
+        state,
+        elapsedMs: 0,
+        ...(selector ? { selector } : {}),
+        ...(text ? { text } : {}),
+      });
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let observer = null;
+      let timerId = null;
+      let pollId = null;
+
+      const cleanup = () => {
+        if (observer) {
+          try {
+            observer.disconnect();
+          } catch {
+            // Ignore disconnect errors
+          }
+          observer = null;
+        }
+        if (timerId !== null) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+        if (pollId !== null) {
+          clearInterval(pollId);
+          pollId = null;
+        }
+        abortListeners.delete(onAbort);
+      };
+
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(payload);
+      };
+
+      const checkNow = () => {
+        if (settled) return;
+        if (abortGeneration !== expectedGen) {
+          finish({ ok: false, aborted: true, error: 'Action aborted by user.' });
+          return;
+        }
+        try {
+          if (evaluateWaitCondition(selector, textLower, state)) {
+            finish({
+              ok: true,
+              matched: true,
+              state,
+              elapsedMs: Math.max(0, Date.now() - startTime),
+              ...(selector ? { selector } : {}),
+              ...(text ? { text } : {}),
+            });
+          }
+        } catch (err) {
+          finish({ ok: false, error: err?.message || 'Error evaluating wait condition.' });
+        }
+      };
+
+      const onAbort = () => {
+        finish({ ok: false, aborted: true, error: 'Action aborted by user.' });
+      };
+
+      abortListeners.add(onAbort);
+
+      const observeTarget = document.documentElement || document.body;
+      if (typeof MutationObserver === 'function' && observeTarget) {
+        try {
+          observer = new MutationObserver(checkNow);
+          observer.observe(observeTarget, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            characterData: true,
+          });
+        } catch {
+          observer = null;
+        }
+      }
+
+      if (typeof setInterval === 'function') {
+        pollId = setInterval(checkNow, 100);
+      }
+
+      timerId = setTimeout(() => {
+        const targetDesc =
+          (selector ? 'selector "' + selector + '"' : '') +
+          (selector && text ? ' with ' : '') +
+          (text ? 'text "' + text + '"' : '');
+        finish({
+          ok: false,
+          timedOut: true,
+          state,
+          elapsedMs: Math.max(0, Date.now() - startTime),
+          error:
+            'Timed out after ' +
+            timeoutMs +
+            'ms waiting for ' +
+            targetDesc +
+            ' to become ' +
+            state +
+            '.',
+        });
+      }, timeoutMs);
+    });
+  }
+
   async function executeAction(toolName, args, actionGen) {
     const isAborted = () => abortGeneration !== actionGen;
     const abortResult = () => ({ ok: false, aborted: true, error: 'Action aborted by user.' });
@@ -2474,6 +2763,181 @@
         const ok = await sleepAbortable(ms, actionGen);
         if (!ok || isAborted()) return abortResult();
         return { ok: true, waitedMs: ms };
+      }
+
+      case 'press_key': {
+        if (typeof args.key !== 'string' || (args.key !== ' ' && !args.key.trim())) {
+          return { ok: false, error: 'press_key requires a non-empty "key" string.' };
+        }
+        const modRes = normalizeModifiers(args.modifiers);
+        if (!modRes.ok) {
+          return { ok: false, error: modRes.error };
+        }
+        if (isCaptchaElement(null, args)) {
+          return {
+            ok: false,
+            humanRequired: true,
+            reason: 'CAPTCHA or anti-bot target blocked. Complete verification manually.',
+          };
+        }
+
+        let targetEl = null;
+        if (args.agentId) {
+          targetEl = findEl(args.agentId);
+          if (!targetEl) {
+            return { ok: false, error: 'Element not found. Call get_page_context to refresh.' };
+          }
+          if (isCaptchaElement(targetEl, args)) {
+            return {
+              ok: false,
+              humanRequired: true,
+              reason: 'CAPTCHA or anti-bot element detected. Complete verification manually.',
+            };
+          }
+          const settled = await scrollIntoViewAndSettle(targetEl, actionGen);
+          if (!settled || isAborted()) return abortResult();
+          setOverlayMode('acting');
+          const keyLabel =
+            (modRes.list.length ? modRes.list.join('+') + '+' : '') +
+            (args.key === ' ' ? 'Space' : args.key.trim());
+          showHighlight(targetEl, 'Key ' + keyLabel);
+          if (typeof targetEl.focus === 'function') {
+            try {
+              targetEl.focus();
+            } catch {
+              // Ignore non-focusable elements
+            }
+          }
+        } else {
+          const active = document.activeElement;
+          if (
+            active &&
+            active.nodeType === 1 &&
+            active !== document.body &&
+            active !== document.documentElement &&
+            !isIgnoredNode(active)
+          ) {
+            if (isCaptchaElement(active, args)) {
+              return {
+                ok: false,
+                humanRequired: true,
+                reason: 'CAPTCHA or anti-bot element is focused. Complete verification manually.',
+              };
+            }
+            targetEl = active;
+          } else {
+            targetEl = document.body || document.documentElement || window;
+          }
+          setOverlayMode('acting');
+        }
+
+        const keyInit = buildKeyboardEventInit(args.key, modRes.flags);
+        const keydownEvent = new KeyboardEvent('keydown', keyInit);
+        const notPrevented = targetEl.dispatchEvent(keydownEvent);
+        if (
+          notPrevented &&
+          !keydownEvent.defaultPrevented &&
+          !modRes.flags.ctrlKey &&
+          !modRes.flags.metaKey &&
+          !modRes.flags.altKey &&
+          (keyInit.key === 'Enter' || keyInit.key.length === 1)
+        ) {
+          targetEl.dispatchEvent(new KeyboardEvent('keypress', keyInit));
+        }
+        targetEl.dispatchEvent(new KeyboardEvent('keyup', keyInit));
+
+        return {
+          ok: true,
+          key: keyInit.key,
+          modifiers: modRes.list,
+          ...(args.agentId ? { agentId: args.agentId } : {}),
+          target: targetEl.tagName ? targetEl.tagName.toLowerCase() : 'window',
+        };
+      }
+
+      case 'hover_element': {
+        if (isCaptchaElement(null, args)) {
+          return {
+            ok: false,
+            humanRequired: true,
+            reason: 'CAPTCHA or anti-bot target blocked. Complete verification manually.',
+          };
+        }
+        if (!args.agentId && !args.selector) {
+          return {
+            ok: false,
+            error: 'hover_element requires at least one of "agentId" or "selector".',
+          };
+        }
+        const el = findEl(args.agentId, args.selector);
+        if (!el) {
+          return { ok: false, error: 'Element not found. Call get_page_context to refresh.' };
+        }
+        if (isCaptchaElement(el, args)) {
+          return {
+            ok: false,
+            humanRequired: true,
+            reason: 'CAPTCHA or anti-bot element detected. Complete verification manually.',
+          };
+        }
+        const settled = await scrollIntoViewAndSettle(el, actionGen);
+        if (!settled || isAborted()) return abortResult();
+        setOverlayMode('acting');
+        showHighlight(el, 'Hover ' + (args.agentId || 'target'));
+        dispatchHoverSequence(el);
+        return {
+          ok: true,
+          hovered: args.agentId || args.selector,
+          text: cleanText(el.innerText || el.textContent, 80),
+        };
+      }
+
+      case 'wait_for_selector': {
+        const selector = typeof args.selector === 'string' ? args.selector.trim() : '';
+        const text = typeof args.text === 'string' ? args.text.trim() : '';
+        if (!selector && !text) {
+          return {
+            ok: false,
+            error: 'wait_for_selector requires at least one of "selector" or "text".',
+          };
+        }
+        if (selector && CAPTCHA_PATTERN.test(selector)) {
+          return {
+            ok: false,
+            humanRequired: true,
+            reason: 'CAPTCHA selector blocked. Complete verification manually.',
+          };
+        }
+        const rawState =
+          args.state === undefined || args.state === null || String(args.state).trim() === ''
+            ? 'visible'
+            : String(args.state).trim().toLowerCase();
+        if (!VALID_WAIT_STATES.has(rawState)) {
+          return {
+            ok: false,
+            error:
+              'Invalid state "' +
+              args.state +
+              '". Use visible, attached, hidden, or detached.',
+          };
+        }
+        if (selector) {
+          try {
+            queryAllDeep(selector);
+          } catch (err) {
+            return { ok: false, error: 'Invalid CSS selector: ' + (err?.message || selector) };
+          }
+        }
+        const rawTimeout =
+          args.timeoutMs === undefined || args.timeoutMs === null || args.timeoutMs === ''
+            ? 3000
+            : Number(args.timeoutMs);
+        const timeoutMs = Number.isFinite(rawTimeout)
+          ? Math.min(Math.max(Math.round(rawTimeout), 100), 10000)
+          : 3000;
+
+        setOverlayMode('reading');
+        return waitForSelectorCondition(selector, text, rawState, timeoutMs, actionGen);
       }
 
       case 'get_page_diagnostics':

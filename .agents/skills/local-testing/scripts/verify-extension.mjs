@@ -2107,6 +2107,694 @@ await check('Issue #19 VM tests (SVG arrow cursor, scan sweep, extraction feedba
   );
 });
 
+// 10. Behavioral VM tests: Keyboard, Hover, History & Smart Wait DOM Tools (Issue #6)
+await check('Issue #6 VM tests (press_key, hover_element, wait_for_selector, history tools, CAPTCHA blocks, abort & provider schema parity)', async () => {
+  const sidepanelSource = readRepoFile('sidepanel.js');
+  const bgSource = readRepoFile('background.js');
+  const contentSource = readRepoFile('content.js');
+
+  // --- (a) sidepanel.js tool declarations, provider schema parity & overlay modes ---
+  class FakeClassList {
+    constructor(initial = []) {
+      this._set = new Set(initial);
+    }
+    add(...cls) {
+      for (const c of cls) this._set.add(c);
+    }
+    remove(...cls) {
+      for (const c of cls) this._set.delete(c);
+    }
+    contains(c) {
+      return this._set.has(c);
+    }
+    toggle(c, force) {
+      if (force === undefined) {
+        if (this._set.has(c)) this._set.delete(c);
+        else this._set.add(c);
+      } else if (force) {
+        this._set.add(c);
+      } else {
+        this._set.delete(c);
+      }
+    }
+  }
+  class FakeDomEl {
+    constructor(id = '') {
+      this.id = id;
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.textContent = '';
+      this.innerHTML = '';
+      this.title = '';
+      this.style = {};
+      this.attrs = {};
+      this.children = [];
+      this.classList = new FakeClassList();
+    }
+    addEventListener() {}
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+    }
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+    }
+    removeAttribute(k) {
+      delete this.attrs[k];
+    }
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    }
+    focus() {}
+  }
+
+  const spDomById = new Map();
+  const getSpEl = (id) => {
+    if (!spDomById.has(id)) spDomById.set(id, new FakeDomEl(id));
+    return spDomById.get(id);
+  };
+  const spSandbox = {
+    globalThis: {},
+    window: null,
+    document: {
+      getElementById: (id) => getSpEl(id),
+      createElement: (tag) => new FakeDomEl(tag),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    },
+    chrome: {
+      storage: { local: { get: async () => ({}), set: async () => {} } },
+      runtime: {
+        connect: () => ({ postMessage: () => {}, onDisconnect: { addListener: () => {} } }),
+        onMessage: { addListener: () => {} },
+        sendMessage: async () => ({ ok: true, tab: { id: 1, title: 'Test', url: 'https://example.com' } }),
+      },
+      tabs: { onActivated: { addListener: () => {} }, onUpdated: { addListener: () => {} } },
+    },
+    URL,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Object,
+    RegExp,
+    Number,
+    String,
+    Math,
+    JSON,
+    Date,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+  };
+  spSandbox.window = spSandbox;
+  spSandbox.globalThis = spSandbox;
+  spSandbox.window.addEventListener = () => {};
+
+  const instrumentedSp = `${sidepanelSource}\n;globalThis.__issue6Exports = {
+    TOOLS,
+    SYSTEM_PROMPT,
+    getActiveTools,
+    getToolOverlayMode,
+  };`;
+  vm.runInNewContext(instrumentedSp, spSandbox, { filename: 'sidepanel.js' });
+  const sp = spSandbox.__issue6Exports;
+
+  const newToolNames = ['press_key', 'hover_element', 'go_back', 'go_forward', 'reload_tab', 'wait_for_selector'];
+  const activeTools = sp.getActiveTools({ developerDiagnostics: { enabled: false } });
+  for (const name of newToolNames) {
+    const tool = activeTools.find((t) => t.name === name);
+    assert.ok(tool, `Expected tool '${name}' in activeTools`);
+    assert.equal(tool.parameters?.type, 'object', `Tool '${name}' must declare object parameters`);
+  }
+
+  // Provider schema parity (Gemini, Anthropic, OpenAI-compatible)
+  const geminiDecls = activeTools.map((t) => {
+    const hasProps = t.parameters?.properties && Object.keys(t.parameters.properties).length > 0;
+    return hasProps ? t : { name: t.name, description: t.description };
+  });
+  const anthropicDecls = activeTools.map((t) => ({
+    name: t.name,
+    description: t.description,
+    input_schema: t.parameters,
+  }));
+  const openaiDecls = activeTools.map((t) => ({ type: 'function', function: t }));
+
+  for (const name of ['go_back', 'go_forward', 'reload_tab']) {
+    const g = geminiDecls.find((d) => d.name === name);
+    assert.equal(g.parameters, undefined, `Gemini declaration for ${name} should omit empty parameters`);
+    const a = anthropicDecls.find((d) => d.name === name);
+    assert.equal(Object.keys(a.input_schema.properties).length, 0, `Anthropic schema for ${name} should have empty properties`);
+    const o = openaiDecls.find((d) => d.function.name === name);
+    assert.equal(Object.keys(o.function.parameters.properties).length, 0, `OpenAI schema for ${name} should have empty properties`);
+  }
+  for (const name of ['press_key', 'hover_element', 'wait_for_selector']) {
+    assert.ok(geminiDecls.find((d) => d.name === name)?.parameters?.properties, `Gemini schema for ${name} missing properties`);
+    assert.ok(anthropicDecls.find((d) => d.name === name)?.input_schema?.properties, `Anthropic schema for ${name} missing properties`);
+    assert.ok(openaiDecls.find((d) => d.function.name === name)?.function?.parameters?.properties, `OpenAI schema for ${name} missing properties`);
+  }
+
+  assert.equal(sp.getToolOverlayMode('wait_for_selector'), 'reading', 'wait_for_selector must use reading overlay mode');
+  assert.equal(sp.getToolOverlayMode('press_key'), 'acting', 'press_key must use acting overlay mode');
+  assert.equal(sp.getToolOverlayMode('hover_element'), 'acting', 'hover_element must use acting overlay mode');
+  assert.equal(sp.getToolOverlayMode('go_back'), 'acting', 'go_back must use acting overlay mode');
+  assert.equal(sp.getToolOverlayMode('go_forward'), 'acting', 'go_forward must use acting overlay mode');
+  assert.equal(sp.getToolOverlayMode('reload_tab'), 'acting', 'reload_tab must use acting overlay mode');
+
+  for (const name of newToolNames) {
+    assert.ok(sp.SYSTEM_PROMPT.includes(name), `SYSTEM_PROMPT should mention ${name}`);
+  }
+
+  // --- (b) background.js history tools & press_key navigation port-close recovery ---
+  let bgOnMessage = null;
+  let tabUpdatedListener = null;
+  let historyIndex = 1;
+  const historyStack = [
+    { url: 'https://example.com/page-1', title: 'Page 1' },
+    { url: 'https://example.com/page-2', title: 'Page 2' },
+    { url: 'https://example.com/page-3', title: 'Page 3' },
+  ];
+  let reloadCalls = 0;
+  let disableGoForward = false;
+
+  const bgTab = {
+    id: 55,
+    url: historyStack[historyIndex].url,
+    title: historyStack[historyIndex].title,
+    windowId: 1,
+    active: true,
+    status: 'complete',
+  };
+
+  const bgTabsApi = {
+    onUpdated: {
+      addListener: (fn) => {
+        tabUpdatedListener = fn;
+      },
+      removeListener: () => {
+        tabUpdatedListener = null;
+      },
+    },
+    onRemoved: { addListener: () => {}, removeListener: () => {} },
+    get: async (id) => {
+      if (id !== 55) throw new Error(`No tab with id: ${id}`);
+      return { ...bgTab };
+    },
+    query: async () => [{ ...bgTab }],
+    goBack: async (id) => {
+      if (id !== 55) throw new Error(`No tab with id: ${id}`);
+      if (historyIndex <= 0) throw new Error('Cannot go back: no previous history entry.');
+      historyIndex -= 1;
+      bgTab.url = historyStack[historyIndex].url;
+      bgTab.title = historyStack[historyIndex].title;
+      queueMicrotask(() => tabUpdatedListener?.(id, { status: 'complete' }));
+    },
+    goForward: async (id) => {
+      if (id !== 55) throw new Error(`No tab with id: ${id}`);
+      if (historyIndex >= historyStack.length - 1) throw new Error('Cannot go forward: no next history entry.');
+      historyIndex += 1;
+      bgTab.url = historyStack[historyIndex].url;
+      bgTab.title = historyStack[historyIndex].title;
+      queueMicrotask(() => tabUpdatedListener?.(id, { status: 'complete' }));
+    },
+    reload: async (id) => {
+      if (id !== 55) throw new Error(`No tab with id: ${id}`);
+      reloadCalls += 1;
+      queueMicrotask(() => tabUpdatedListener?.(id, { status: 'complete' }));
+    },
+    sendMessage: async (_tabId, msg) => {
+      if (msg.type === 'BROWSERPILOT_PING') return { ok: true };
+      if (msg.type === 'BROWSERPILOT_DOM_ACTION' && msg.toolName === 'press_key') {
+        throw new Error('The message port closed before a response was received.');
+      }
+      return { ok: true };
+    },
+  };
+
+  const bgSandbox = {
+    globalThis: {},
+    chrome: {
+      runtime: {
+        id: 'ext-issue6-id',
+        getURL: (p) => `chrome-extension://ext-issue6-id/${p}`,
+        onInstalled: { addListener: () => {} },
+        onMessage: { addListener: (fn) => (bgOnMessage = fn) },
+        onConnect: { addListener: () => {} },
+      },
+      action: { onClicked: { addListener: () => {} } },
+      windows: {
+        WINDOW_ID_NONE: -1,
+        onFocusChanged: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+        get: async (id) => ({ id: id ?? 1, type: 'normal' }),
+      },
+      tabs: bgTabsApi,
+      scripting: { executeScript: async () => {} },
+      permissions: { contains: async () => true },
+    },
+    URL,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Number,
+    Error,
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+  };
+  bgSandbox.globalThis = bgSandbox;
+  vm.runInNewContext(bgSource, bgSandbox, { filename: 'background.js' });
+
+  const callBg = (msg) =>
+    new Promise((resolve) => {
+      const ret = bgOnMessage(msg, { id: 'ext-issue6-id' }, resolve);
+      if (ret === false || ret === undefined) resolve(undefined);
+    });
+
+  const backOk = await callBg({ type: 'BROWSERPILOT_EXEC_TOOL', tabId: 55, toolName: 'go_back', args: {} });
+  assert.equal(backOk?.ok, true, 'go_back should succeed');
+  assert.equal(backOk?.url, 'https://example.com/page-1');
+  assert.equal(backOk?.title, 'Page 1');
+
+  const backNoHistory = await callBg({ type: 'BROWSERPILOT_EXEC_TOOL', tabId: 55, toolName: 'go_back', args: {} });
+  assert.equal(backNoHistory?.ok, false, 'go_back with no history must return ok: false');
+  assert.ok(/no previous history/i.test(backNoHistory?.error || ''));
+
+  const fwdOk = await callBg({ type: 'BROWSERPILOT_EXEC_TOOL', tabId: 55, toolName: 'go_forward', args: {} });
+  assert.equal(fwdOk?.ok, true, 'go_forward should succeed');
+  assert.equal(fwdOk?.url, 'https://example.com/page-2');
+
+  const reloadOk = await callBg({ type: 'BROWSERPILOT_EXEC_TOOL', tabId: 55, toolName: 'reload_tab', args: {} });
+  assert.equal(reloadOk?.ok, true, 'reload_tab should succeed');
+  assert.equal(reloadCalls, 1, 'reload_tab must call ext.tabs.reload');
+
+  // Unsupported API graceful error
+  const savedGoForward = bgTabsApi.goForward;
+  bgTabsApi.goForward = undefined;
+  const fwdUnsupported = await callBg({ type: 'BROWSERPILOT_EXEC_TOOL', tabId: 55, toolName: 'go_forward', args: {} });
+  bgTabsApi.goForward = savedGoForward;
+  assert.equal(fwdUnsupported?.ok, false, 'go_forward must return ok: false when API is unavailable');
+  assert.ok(/not supported/i.test(fwdUnsupported?.error || ''));
+
+  // press_key navigation port-close recovery
+  const pressNav = await callBg({
+    type: 'BROWSERPILOT_EXEC_TOOL',
+    tabId: 55,
+    toolName: 'press_key',
+    args: { key: 'Enter' },
+  });
+  assert.equal(pressNav?.ok, true, 'press_key navigation port-close should recover with ok: true');
+  assert.equal(pressNav?.navigated, true);
+
+  // --- (c) content.js press_key, hover_element, wait_for_selector ---
+  let contentOnMessage = null;
+  const activeObservers = new Set();
+
+  class FakeMutationObserver {
+    constructor(cb) {
+      this._cb = cb;
+      this._connected = false;
+    }
+    observe() {
+      this._connected = true;
+      activeObservers.add(this);
+    }
+    disconnect() {
+      this._connected = false;
+      activeObservers.delete(this);
+    }
+    trigger() {
+      if (this._connected) this._cb([], this);
+    }
+  }
+  const notifyObservers = () => {
+    for (const obs of Array.from(activeObservers)) obs.trigger();
+  };
+
+  class FakeEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.bubbles = Boolean(init.bubbles);
+      this.cancelable = Boolean(init.cancelable);
+      this.composed = Boolean(init.composed);
+      this.defaultPrevented = false;
+      Object.assign(this, init);
+    }
+    preventDefault() {
+      this.defaultPrevented = true;
+    }
+  }
+
+  class FakeEl {
+    constructor(tag, attrs = {}, rect = null) {
+      this.nodeType = 1;
+      this.isConnected = true;
+      this.tagName = tag.toUpperCase();
+      this.attrs = { ...attrs };
+      this.id = attrs.id || '';
+      this.innerText = attrs.text || '';
+      this.textContent = attrs.text || '';
+      this.style = { display: 'block', visibility: 'visible', opacity: '1' };
+      this.children = [];
+      this.parentElement = null;
+      this.focused = false;
+      this.dispatchedEvents = [];
+      this._rect = rect || { width: 120, height: 32, top: 80, left: 40, right: 160, bottom: 112 };
+    }
+    get attributes() {
+      return Object.entries(this.attrs).map(([name, value]) => ({ name, value: String(value) }));
+    }
+    getRootNode() {
+      return fakeDoc;
+    }
+    getAttribute(k) {
+      if (k === 'id' && this.id) return this.id;
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+      if (k === 'id') this.id = String(v);
+    }
+    removeAttribute(k) {
+      delete this.attrs[k];
+    }
+    matches(sel) {
+      if (sel.includes('data-browserpilot-ignore')) return this.attrs['data-browserpilot-ignore'] === 'true';
+      if (sel.includes('g-recaptcha')) return (this.attrs.class || '').includes('g-recaptcha');
+      return false;
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll() {
+      return [];
+    }
+    getBoundingClientRect() {
+      return this._rect;
+    }
+    checkVisibility() {
+      return this.isConnected && this.style.display !== 'none' && this.style.visibility !== 'hidden' && this.style.opacity !== '0';
+    }
+    scrollIntoView() {}
+    focus() {
+      this.focused = true;
+      fakeDoc.activeElement = this;
+    }
+    dispatchEvent(evt) {
+      this.dispatchedEvents.push(evt);
+      return !evt.defaultPrevented;
+    }
+    appendChild(c) {
+      this.children.push(c);
+      c.parentElement = this;
+      c.isConnected = true;
+      return c;
+    }
+    remove() {
+      this.isConnected = false;
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+        this.parentElement = null;
+      }
+    }
+    attachShadow() {
+      const sr = new FakeEl('shadow-root');
+      this.shadowRoot = sr;
+      return sr;
+    }
+    addEventListener() {}
+  }
+
+  const hoverBtn = new FakeEl('button', { id: 'hover-btn', text: 'Hover Menu', 'data-browserpilot-id': 'e1' });
+  const keyBtn = new FakeEl('button', { id: 'key-btn', text: 'Shortcut Target', 'data-browserpilot-id': 'e2' });
+  const captchaBtn = new FakeEl('button', { id: 'recaptcha-btn', class: 'g-recaptcha', text: 'I am not a robot', 'data-browserpilot-id': 'e3' });
+  const spinnerEl = new FakeEl('div', { id: 'loading-spinner', text: 'Loading...' });
+  const dynamicEl = new FakeEl('div', { id: 'async-toast', text: 'Saved successfully' });
+  dynamicEl.isConnected = false;
+
+  const body = new FakeEl('body', { text: 'Initial page content' });
+  body.appendChild(hoverBtn);
+  body.appendChild(keyBtn);
+  body.appendChild(captchaBtn);
+  body.appendChild(spinnerEl);
+
+  const htmlEl = new FakeEl('html');
+  htmlEl.appendChild(body);
+
+  const fakeDoc = {
+    title: 'Issue 6 VM',
+    body,
+    documentElement: htmlEl,
+    activeElement: body,
+    createElement: (tag) => new FakeEl(tag),
+    createElementNS: (_ns, tag) => new FakeEl(tag),
+    getElementById: (id) => {
+      const walk = (n) => {
+        if (n.id === id) return n;
+        for (const c of n.children || []) {
+          const found = walk(c);
+          if (found) return found;
+        }
+        return null;
+      };
+      return walk(htmlEl);
+    },
+    querySelector: () => null,
+    querySelectorAll: (sel) => {
+      if (sel === '::invalid[[[') throw new Error('Invalid selector');
+      const all = [];
+      const walk = (n) => {
+        if (n !== htmlEl) all.push(n);
+        for (const c of n.children || []) walk(c);
+      };
+      walk(htmlEl);
+      if (sel === '*') return all;
+      if (sel.startsWith('[data-browserpilot-id="')) {
+        const m = sel.match(/\[data-browserpilot-id="([^"]+)"\]/);
+        return m ? all.filter((n) => n.getAttribute('data-browserpilot-id') === m[1]) : [];
+      }
+      if (sel.startsWith('#')) {
+        const id = sel.slice(1);
+        return all.filter((n) => n.id === id);
+      }
+      return [];
+    },
+  };
+
+  const cSandbox = {
+    globalThis: {},
+    window: null,
+    document: fakeDoc,
+    location: { href: 'https://example.com/app' },
+    innerHeight: 800,
+    innerWidth: 1200,
+    scrollX: 0,
+    scrollY: 0,
+    CSS: { escape: (s) => String(s) },
+    Element: FakeEl,
+    HTMLElement: FakeEl,
+    HTMLInputElement: class extends FakeEl {},
+    HTMLTextAreaElement: class extends FakeEl {},
+    HTMLSelectElement: class extends FakeEl {},
+    HTMLFormElement: class extends FakeEl {},
+    KeyboardEvent: FakeEvent,
+    PointerEvent: FakeEvent,
+    MouseEvent: FakeEvent,
+    Event: FakeEvent,
+    MutationObserver: FakeMutationObserver,
+    getComputedStyle: (el) => ({
+      display: el?.style?.display || 'block',
+      visibility: el?.style?.visibility || 'visible',
+      opacity: el?.style?.opacity || '1',
+      overflow: 'visible',
+    }),
+    requestAnimationFrame: (cb) => setTimeout(cb, 0),
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Object,
+    RegExp,
+    Number,
+    String,
+    Math,
+    Date,
+    chrome: {
+      runtime: {
+        onMessage: { addListener: (fn) => (contentOnMessage = fn) },
+        sendMessage: () => Promise.resolve(),
+      },
+    },
+    console: { log() {}, warn() {}, error() {} },
+  };
+  cSandbox.window = cSandbox;
+  cSandbox.globalThis = cSandbox;
+  vm.runInNewContext(contentSource, cSandbox, { filename: 'content.js' });
+
+  const sendContent = (msg) =>
+    new Promise((resolve) => {
+      const ret = contentOnMessage(msg, {}, resolve);
+      if (ret === false || ret === undefined) resolve(undefined);
+    });
+
+  await sendContent({ type: 'BROWSERPILOT_OPERATING_UI', active: true, actionText: 'Testing', mode: 'acting' });
+
+  // press_key with modifiers & agentId
+  const keyRes = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'press_key',
+    args: { key: 'k', modifiers: ['ctrl', 'shift'], agentId: 'e2' },
+  });
+  assert.equal(keyRes?.ok, true, 'press_key should succeed');
+  assert.equal(keyBtn.focused, true, 'press_key must focus agentId target');
+  assert.deepEqual(
+    keyBtn.dispatchedEvents.map((e) => e.type),
+    ['keydown', 'keyup'],
+    'press_key with ctrl modifier should dispatch keydown and keyup (no keypress)',
+  );
+  assert.equal(keyBtn.dispatchedEvents[0].key, 'k');
+  assert.equal(keyBtn.dispatchedEvents[0].code, 'KeyK');
+  assert.equal(keyBtn.dispatchedEvents[0].ctrlKey, true);
+  assert.equal(keyBtn.dispatchedEvents[0].shiftKey, true);
+  assert.equal(keyBtn.dispatchedEvents[0].metaKey, false);
+
+  // press_key Enter without modifiers dispatches keydown, keypress, keyup
+  keyBtn.dispatchedEvents.length = 0;
+  const enterRes = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'press_key',
+    args: { key: 'Enter', agentId: 'e2' },
+  });
+  assert.equal(enterRes?.ok, true);
+  assert.deepEqual(keyBtn.dispatchedEvents.map((e) => e.type), ['keydown', 'keypress', 'keyup']);
+
+  // press_key blocks CAPTCHA target
+  const keyCaptcha = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'press_key',
+    args: { key: 'Space', agentId: 'e3' },
+  });
+  assert.equal(keyCaptcha?.ok, false);
+  assert.equal(keyCaptcha?.humanRequired, true, 'press_key must block CAPTCHA target with humanRequired: true');
+
+  // hover_element dispatches full pointer/mouse sequence
+  const hoverRes = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'hover_element',
+    args: { agentId: 'e1' },
+  });
+  assert.equal(hoverRes?.ok, true, 'hover_element should succeed');
+  assert.deepEqual(
+    hoverBtn.dispatchedEvents.map((e) => e.type),
+    ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'mousemove'],
+    'hover_element must dispatch pointerover/pointerenter/mouseover/mouseenter/mousemove',
+  );
+
+  // hover_element blocks CAPTCHA target (both by selector and agentId)
+  const hoverCaptchaSel = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'hover_element',
+    args: { selector: '#recaptcha-btn' },
+  });
+  assert.equal(hoverCaptchaSel?.ok, false);
+  assert.equal(hoverCaptchaSel?.humanRequired, true, 'hover_element must block CAPTCHA selector');
+
+  const hoverCaptchaId = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'hover_element',
+    args: { agentId: 'e3' },
+  });
+  assert.equal(hoverCaptchaId?.ok, false);
+  assert.equal(hoverCaptchaId?.humanRequired, true, 'hover_element must block CAPTCHA agentId');
+
+  // wait_for_selector: appearance via MutationObserver
+  const appearPromise = sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'wait_for_selector',
+    args: { selector: '#async-toast', text: 'Saved', state: 'visible', timeoutMs: 2000 },
+  });
+  setTimeout(() => {
+    body.appendChild(dynamicEl);
+    notifyObservers();
+  }, 30);
+  const appearRes = await appearPromise;
+  assert.equal(appearRes?.ok, true, 'wait_for_selector appearance should succeed');
+  assert.equal(appearRes?.matched, true);
+  assert.equal(activeObservers.size, 0, 'MutationObserver must disconnect after match');
+
+  // wait_for_selector: disappearance (hidden) via MutationObserver
+  const hidePromise = sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'wait_for_selector',
+    args: { selector: '#loading-spinner', state: 'hidden', timeoutMs: 2000 },
+  });
+  setTimeout(() => {
+    spinnerEl.style.display = 'none';
+    notifyObservers();
+  }, 30);
+  const hideRes = await hidePromise;
+  assert.equal(hideRes?.ok, true, 'wait_for_selector hidden should succeed');
+  assert.equal(activeObservers.size, 0, 'MutationObserver must disconnect after hide match');
+
+  // wait_for_selector: disappearance (detached) via MutationObserver
+  const detachPromise = sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'wait_for_selector',
+    args: { selector: '#async-toast', state: 'detached', timeoutMs: 2000 },
+  });
+  setTimeout(() => {
+    dynamicEl.remove();
+    notifyObservers();
+  }, 30);
+  const detachRes = await detachPromise;
+  assert.equal(detachRes?.ok, true, 'wait_for_selector detached should succeed');
+
+  // wait_for_selector: timeout
+  const timeoutRes = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'wait_for_selector',
+    args: { selector: '#never-appears', state: 'visible', timeoutMs: 120 },
+  });
+  assert.equal(timeoutRes?.ok, false, 'wait_for_selector timeout must return ok: false');
+  assert.equal(timeoutRes?.timedOut, true, 'wait_for_selector timeout must set timedOut: true');
+  assert.equal(activeObservers.size, 0, 'MutationObserver must disconnect on timeout');
+
+  // wait_for_selector: CAPTCHA selector blocked
+  const waitCaptcha = await sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'wait_for_selector',
+    args: { selector: '.g-recaptcha' },
+  });
+  assert.equal(waitCaptcha?.ok, false);
+  assert.equal(waitCaptcha?.humanRequired, true, 'wait_for_selector must block CAPTCHA selector');
+
+  // wait_for_selector: abort via operating end (abortGeneration / abortListeners)
+  const abortPromise = sendContent({
+    type: 'BROWSERPILOT_DOM_ACTION',
+    toolName: 'wait_for_selector',
+    args: { selector: '#never-appears-abort', state: 'visible', timeoutMs: 5000 },
+  });
+  setTimeout(() => {
+    sendContent({ type: 'BROWSERPILOT_OPERATING_UI', active: false, actionText: '' });
+  }, 30);
+  const abortRes = await abortPromise;
+  assert.equal(abortRes?.ok, false, 'Aborted wait_for_selector must return ok: false');
+  assert.equal(abortRes?.aborted, true, 'Aborted wait_for_selector must set aborted: true');
+  assert.equal(activeObservers.size, 0, 'MutationObserver must disconnect on abort');
+});
+
 const failedCount = results.filter((r) => !r.ok).length;
 console.log(`\nSummary: ${results.length - failedCount}/${results.length} checks passed.`);
 if (failedCount > 0) process.exit(1);
