@@ -100,6 +100,8 @@ body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  overflow-y: auto;
+  max-height: 70vh;
 }
 
 .settings-section {
@@ -109,12 +111,34 @@ body {
   padding-top: 6px;
   border-top: 1px solid var(--border);
 }
+.settings-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 .settings-section-title {
   font-size: 11px;
   font-weight: 600;
   color: var(--muted);
   text-transform: uppercase;
   letter-spacing: 0.03em;
+}
+.field-counter {
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.field-counter.at-limit {
+  color: var(--danger);
+  font-weight: 600;
+}
+.settings-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
 }
 .toggle-field {
   display: flex;

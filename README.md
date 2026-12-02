@@ -24,7 +24,7 @@ Built with zero-dependency vanilla HTML, CSS, and JavaScript (no bundler or exte
 - **Human-in-the-Loop CAPTCHA Handling:** Automatically detects visible CAPTCHA/human-verification gates (or attempts to interact with CAPTCHA controls), pauses the agent without trying to solve or bypass them, and lets you complete the check manually before clicking **Resume**.
 - **Step-Limit Pause & Continue:** Pauses automatically every 25 steps with a banner offering **Continue (+25 steps)** (seamlessly extending the step budget without losing conversation or tool context) or **Stop** (ending cleanly with a stop notice).
 - **Framework-Friendly Interactions:** Uses native property setters (`setNativeValue`) and dispatches pointer, mouse, `input`, `change`, and keyboard events so modern web apps (e.g., React/Vue) register updates.
-- **Local-First Settings:** Per-provider configuration and API keys are stored strictly locally in `storage.local` (`browserpilotConfig`).
+- **Local-First Settings & User Memory:** Per-provider configuration, API keys, and optional **Custom Instructions / User Memory** (up to 2,000 characters) are stored strictly locally in `storage.local` (`browserpilotConfig`). When set, your preferences are cleanly appended to the agent's system prompt across Gemini, Anthropic, and OpenAI-compatible providers (and omitted cleanly when empty).
 - **Adaptive Theme:** Automatically switches between light and dark mode based on system `prefers-color-scheme`.
 
 ---
@@ -83,8 +83,9 @@ node scripts/build.mjs chrome firefox
 
 1. Click **Settings** in the BrowserPilot header.
 2. Choose a **Provider**, customize the **Model ID** (and **Endpoint URL** if using a local/custom provider), and paste your **API Key** if required.
-3. *(Optional)* Enable **Developer Diagnostics** to let the agent inspect runtime errors and failed network resources via `get_page_diagnostics` (restricted to `localhost`, `127.0.0.1`, and `[::1]` by default unless you uncheck **Localhost only**).
-4. Click **Save Settings**.
+3. *(Optional)* Add **Custom Instructions / User Memory** (up to 2,000 characters) for standing preferences, role, or formatting rules. Stored locally in your browser and appended to LLM prompts—do not enter passwords, API keys, or payment details.
+4. *(Optional)* Enable **Developer Diagnostics** to let the agent inspect runtime errors and failed network resources via `get_page_diagnostics` (restricted to `localhost`, `127.0.0.1`, and `[::1]` by default unless you uncheck **Localhost only**).
+5. Click **Save Settings**.
 
 ### Using Local Models (Ollama / LM Studio)
 
@@ -163,9 +164,9 @@ BrowserPilot pauses and asks for your explicit confirmation in the side panel (`
 - **Permissions (`manifest.json`):**
   - `sidePanel` *(Chrome/Chromium only; omitted in Firefox/Safari builds)* — renders BrowserPilot in the Chrome Side Panel.
   - `activeTab`, `tabs`, `scripting` — reads the active tab title/URL, navigates tabs, and injects `content.js` **on demand** into the target webpage only when BrowserPilot runs (no static `<all_urls>` content script runs automatically on every page load).
-  - `storage` — persists per-provider settings and API keys locally in `storage.local`.
+  - `storage` — persists per-provider settings, API keys, and optional Custom Instructions / User Memory locally in `storage.local`.
   - Host permissions (`https://*/*`, `http://*/*`) — allows on-demand script injection across HTTP/HTTPS pages and direct API calls from the extension UI to cloud and local (`localhost`, `127.0.0.1`, `[::1]`) LLM endpoints. *(On Firefox MV3, grant "Access your data for all websites" under **Add-ons Manager → BrowserPilot → Permissions**.)*
-- **Privacy:** No backend proxy is used. Prompts, page context extracted during a run (with password input values redacted), and API keys are sent directly from your browser to the LLM provider you configure.
+- **Privacy:** No backend proxy is used. Prompts, optional local user memory, page context extracted during a run (with password input values redacted), and API keys are sent directly from your browser to the LLM provider you configure. Do not store passwords, API keys, or payment details in Custom Instructions / User Memory.
 - **Restricted Pages:** Browsers block extensions from scripting internal browser pages (such as `chrome://*`, `edge://*`, `about:*`, `view-source:*`, extension pages, or browser extension stores).
 
 ---

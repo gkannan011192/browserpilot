@@ -2107,6 +2107,343 @@ await check('Issue #19 VM tests (SVG arrow cursor, scan sweep, extraction feedba
   );
 });
 
+// 10. Behavioral VM tests: sidepanel.js (Issue #14 local user memory & preferences profile)
+await check('sidepanel.js VM tests (Issue #14 user memory defaults, persistence, char limit & 3-provider prompt injection)', async () => {
+  const sidepanelSource = readRepoFile('sidepanel.js');
+  const sidepanelHtml = readRepoFile('sidepanel.html');
+
+  // (a) Settings HTML contract: textarea, counter, maxlength, and local-only privacy reminder
+  assert.ok(sidepanelHtml.includes('id="user-memory-input"'), 'sidepanel.html must declare #user-memory-input');
+  assert.ok(sidepanelHtml.includes('id="user-memory-count"'), 'sidepanel.html must declare #user-memory-count');
+  assert.ok(sidepanelHtml.includes('maxlength="2000"'), '#user-memory-input must declare maxlength="2000"');
+  assert.ok(
+    /local/i.test(sidepanelHtml) && /password/i.test(sidepanelHtml) && /payment/i.test(sidepanelHtml),
+    'sidepanel.html must include a local-only privacy reminder warning against passwords and payment details',
+  );
+
+  class FakeClassList {
+    constructor(initial = []) {
+      this._set = new Set(initial);
+    }
+    add(...cls) {
+      for (const c of cls) this._set.add(c);
+    }
+    remove(...cls) {
+      for (const c of cls) this._set.delete(c);
+    }
+    contains(c) {
+      return this._set.has(c);
+    }
+    toggle(c, force) {
+      if (force === undefined) {
+        if (this._set.has(c)) this._set.delete(c);
+        else this._set.add(c);
+      } else if (force) {
+        this._set.add(c);
+      } else {
+        this._set.delete(c);
+      }
+    }
+  }
+
+  class FakeDomEl {
+    constructor(id = '') {
+      this.id = id;
+      this.value = '';
+      this.checked = false;
+      this.textContent = '';
+      this.innerHTML = '';
+      this.title = '';
+      this.disabled = false;
+      this.scrollTop = 0;
+      this.scrollHeight = 0;
+      this.style = {};
+      this.attrs = {};
+      this.children = [];
+      this.listeners = new Map();
+      this.classList = new FakeClassList(
+        id === 'token-usage' || id === 'hitl-banner' || id === 'settings-panel' || id === 'settings-notice'
+          ? ['hidden']
+          : [],
+      );
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    dispatch(type) {
+      for (const fn of this.listeners.get(type) || []) fn({ target: this, preventDefault() {} });
+    }
+    click() {
+      this.dispatch('click');
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+    }
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+    }
+    removeAttribute(k) {
+      delete this.attrs[k];
+    }
+    querySelector() {
+      return null;
+    }
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    }
+    focus() {}
+  }
+
+  const stored = {};
+  const fetchCalls = [];
+
+  function bootSidepanelVm(initialStored = {}) {
+    Object.keys(stored).forEach((k) => delete stored[k]);
+    Object.assign(stored, JSON.parse(JSON.stringify(initialStored)));
+    fetchCalls.length = 0;
+
+    const domById = new Map();
+    const getEl = (id) => {
+      if (!domById.has(id)) domById.set(id, new FakeDomEl(id));
+      return domById.get(id);
+    };
+
+    const sandbox = {
+      globalThis: {},
+      window: null,
+      DOMException,
+      document: {
+        getElementById: (id) => getEl(id),
+        createElement: (tag) => new FakeDomEl(tag),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      },
+      fetch: async (url, init) => {
+        const parsedBody = init?.body ? JSON.parse(init.body) : null;
+        fetchCalls.push({ url, body: parsedBody });
+        if (url.includes('generativelanguage.googleapis.com')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ text: 'GEMINI_OK' }] } }],
+              }),
+          };
+        }
+        if (url.includes('api.anthropic.com')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                stop_reason: 'end_turn',
+                content: [{ type: 'text', text: 'ANTHROPIC_OK' }],
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'OPENAI_OK' } }],
+            }),
+        };
+      },
+      chrome: {
+        storage: {
+          local: {
+            get: async (keys) => {
+              const out = {};
+              for (const k of keys || []) {
+                if (Object.prototype.hasOwnProperty.call(stored, k)) {
+                  out[k] = JSON.parse(JSON.stringify(stored[k]));
+                }
+              }
+              return out;
+            },
+            set: async (obj) => {
+              for (const [k, v] of Object.entries(obj || {})) {
+                stored[k] = JSON.parse(JSON.stringify(v));
+              }
+            },
+          },
+        },
+        runtime: {
+          connect: () => ({
+            postMessage: () => {},
+            disconnect: () => {},
+            onDisconnect: { addListener: () => {} },
+          }),
+          onMessage: { addListener: () => {} },
+          sendMessage: async (msg) => {
+            if (msg?.type === 'BROWSERPILOT_GET_ACTIVE_TAB') {
+              return { ok: true, tab: { id: 1, title: 'Test Page', url: 'https://example.com/' } };
+            }
+            return { ok: true };
+          },
+        },
+        tabs: {
+          onActivated: { addListener: () => {} },
+          onUpdated: { addListener: () => {} },
+        },
+      },
+      URL,
+      Promise,
+      Set,
+      Map,
+      Array,
+      Object,
+      RegExp,
+      Number,
+      String,
+      Math,
+      JSON,
+      Date,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      console: { log() {}, warn() {}, error() {} },
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    sandbox.window.addEventListener = () => {};
+
+    const instrumented = `${sidepanelSource}\n;globalThis.__bpMemoryExports = {
+      MAX_USER_MEMORY_CHARS,
+      SYSTEM_PROMPT,
+      createDefaultConfig,
+      normalizeUserMemory,
+      normalizeAndMigrateConfig,
+      buildSystemPrompt,
+      getActiveRunConfig,
+      runAgent,
+      configReady,
+      getConfig: () => config,
+    };`;
+    vm.runInNewContext(instrumented, sandbox, { filename: 'sidepanel.js' });
+    return { api: sandbox.__bpMemoryExports, getEl };
+  }
+
+  // (b) Default empty, whitespace trimming, and 2,000-char limit
+  const vm1 = bootSidepanelVm({});
+  await vm1.api.configReady;
+  assert.equal(vm1.api.MAX_USER_MEMORY_CHARS, 2000, 'Expected MAX_USER_MEMORY_CHARS to be 2000');
+  assert.equal(vm1.api.createDefaultConfig().userMemory, '', 'Default config userMemory must be empty string');
+  assert.equal(vm1.api.normalizeUserMemory('   \n\t  '), '', 'Whitespace-only userMemory must normalize to empty string');
+  assert.equal(vm1.api.normalizeUserMemory(null), '', 'Non-string userMemory must normalize to empty string');
+  assert.equal(vm1.api.normalizeUserMemory('  Prefer metric units.  '), 'Prefer metric units.');
+
+  const oversized = 'A'.repeat(2500);
+  const clamped = vm1.api.normalizeUserMemory(oversized);
+  assert.equal(clamped.length, 2000, 'Oversized userMemory must be truncated to 2000 chars');
+
+  const migrated = vm1.api.normalizeAndMigrateConfig({
+    configVersion: 2,
+    provider: 'gemini',
+    providers: {},
+    userMemory: '  ' + oversized + '  ',
+  });
+  assert.equal(migrated.config.userMemory.length, 2000, 'normalizeAndMigrateConfig must bound userMemory to 2000 chars');
+  assert.equal(migrated.needsPersist, true, 'Over-limit/untrimmed stored userMemory should flag needsPersist');
+
+  // (c) buildSystemPrompt omits cleanly when empty and appends cleanly when non-empty
+  const emptyPrompt = vm1.api.buildSystemPrompt({ userMemory: '' });
+  assert.equal(emptyPrompt, vm1.api.SYSTEM_PROMPT, 'Empty userMemory must leave SYSTEM_PROMPT untouched');
+  const wsPrompt = vm1.api.buildSystemPrompt({ userMemory: '   \n  ' });
+  assert.equal(wsPrompt, vm1.api.SYSTEM_PROMPT, 'Whitespace-only userMemory must leave SYSTEM_PROMPT untouched');
+
+  const sampleMemory = 'Always reply in concise bullet points. Prefer metric units.';
+  const withMemoryPrompt = vm1.api.buildSystemPrompt({ userMemory: sampleMemory });
+  assert.ok(withMemoryPrompt.startsWith(vm1.api.SYSTEM_PROMPT), 'Prompt with memory must preserve SYSTEM_PROMPT prefix');
+  assert.ok(
+    withMemoryPrompt.includes('User Preferences & Custom Instructions') && withMemoryPrompt.includes(sampleMemory),
+    'Prompt with memory must include user preferences block',
+  );
+
+  // (d) Live counter clamping + Settings Save persistence into browserpilotConfig
+  const memInput = vm1.getEl('user-memory-input');
+  const memCount = vm1.getEl('user-memory-count');
+  assert.equal(memCount.textContent, '0 / 2000', 'Initial counter must read 0 / 2000');
+
+  memInput.value = 'X'.repeat(2100);
+  memInput.dispatch('input');
+  assert.equal(memInput.value.length, 2000, 'Input handler must clamp value to 2000 chars');
+  assert.equal(memCount.textContent, '2000 / 2000', 'Counter must read 2000 / 2000 at limit');
+  assert.equal(memCount.classList.contains('at-limit'), true, 'Counter must add .at-limit class at limit');
+
+  // Set provider settings + trimmed user memory and click Save Settings
+  vm1.getEl('provider-select').value = 'gemini';
+  vm1.getEl('model-input').value = 'gemini-4-hydrogen';
+  vm1.getEl('apikey-input').value = 'test-gemini-key';
+  memInput.value = '  ' + sampleMemory + '  ';
+  memInput.dispatch('input');
+  vm1.getEl('save-settings').click();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(stored.browserpilotConfig?.userMemory, sampleMemory, 'Save Settings must persist trimmed userMemory');
+
+  // (e) Reload into fresh VM and verify persistence + prompt injection across all 3 LLM providers
+  const persistedSnapshot = JSON.parse(JSON.stringify(stored));
+  persistedSnapshot.browserpilotConfig.providers.gemini = {
+    model: 'gemini-4-hydrogen',
+    baseUrl: '',
+    apiKey: 'test-gemini-key',
+  };
+  persistedSnapshot.browserpilotConfig.providers.anthropic = {
+    model: 'claude-sonnet-4-20250514',
+    baseUrl: 'https://api.anthropic.com/v1/messages',
+    apiKey: 'test-anthropic-key',
+  };
+  persistedSnapshot.browserpilotConfig.providers.openai = {
+    model: 'gpt-4.1',
+    baseUrl: 'https://api.openai.com/v1/chat/completions',
+    apiKey: 'test-openai-key',
+  };
+
+  for (const provider of ['gemini', 'anthropic', 'openai']) {
+    // With userMemory set
+    const withMemStore = JSON.parse(JSON.stringify(persistedSnapshot));
+    withMemStore.browserpilotConfig.provider = provider;
+    const vmWith = bootSidepanelVm(withMemStore);
+    await vmWith.api.configReady;
+    assert.equal(vmWith.getEl('user-memory-input').value, sampleMemory, `${provider}: reloaded input must preserve userMemory`);
+    await vmWith.api.runAgent('Summarize page');
+    assert.equal(fetchCalls.length, 1, `${provider}: expected 1 LLM request`);
+    const bodyWith = fetchCalls[0].body;
+    const sysWith =
+      provider === 'gemini'
+        ? bodyWith?.systemInstruction?.parts?.[0]?.text
+        : provider === 'anthropic'
+          ? bodyWith?.system
+          : bodyWith?.messages?.[0]?.content;
+    assert.ok(
+      typeof sysWith === 'string' && sysWith.includes(sampleMemory),
+      `${provider}: outgoing system prompt must include userMemory`,
+    );
+
+    // With userMemory empty
+    const emptyMemStore = JSON.parse(JSON.stringify(persistedSnapshot));
+    emptyMemStore.browserpilotConfig.provider = provider;
+    emptyMemStore.browserpilotConfig.userMemory = '';
+    const vmEmpty = bootSidepanelVm(emptyMemStore);
+    await vmEmpty.api.configReady;
+    await vmEmpty.api.runAgent('Summarize page');
+    assert.equal(fetchCalls.length, 1, `${provider} (empty): expected 1 LLM request`);
+    const bodyEmpty = fetchCalls[0].body;
+    const sysEmpty =
+      provider === 'gemini'
+        ? bodyEmpty?.systemInstruction?.parts?.[0]?.text
+        : provider === 'anthropic'
+          ? bodyEmpty?.system
+          : bodyEmpty?.messages?.[0]?.content;
+    assert.equal(sysEmpty, vmEmpty.api.SYSTEM_PROMPT, `${provider}: empty userMemory must omit preferences block cleanly`);
+  }
+});
+
 const failedCount = results.filter((r) => !r.ok).length;
 console.log(`\nSummary: ${results.length - failedCount}/${results.length} checks passed.`);
 if (failedCount > 0) process.exit(1);
