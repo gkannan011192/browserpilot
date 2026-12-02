@@ -80,6 +80,20 @@ await check('dist/{chrome,firefox,safari} manifests, icons, and file sync', () =
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     assert.equal(manifest.manifest_version, 3, `${target}: expected MV3`);
     assert.equal(manifest.content_scripts, undefined, `${target}: static content_scripts should not be declared`);
+    assert.ok(
+      Array.isArray(manifest.permissions) && manifest.permissions.includes('contextMenus'),
+      `${target}: missing contextMenus permission`,
+    );
+    assert.equal(
+      manifest.commands?._execute_action?.suggested_key?.default,
+      'Alt+Shift+B',
+      `${target}: missing or unexpected commands._execute_action.suggested_key.default`,
+    );
+    assert.equal(
+      manifest.commands?._execute_action?.suggested_key?.mac,
+      'Alt+Shift+B',
+      `${target}: missing or unexpected commands._execute_action.suggested_key.mac`,
+    );
 
     if (target === 'chrome') {
       assert.ok(manifest.side_panel?.default_path === 'sidepanel.html', 'chrome: missing side_panel');
@@ -2105,6 +2119,342 @@ await check('Issue #19 VM tests (SVG arrow cursor, scan sweep, extraction feedba
     sentRuntimeMessages.some((m) => m?.type === 'BROWSERPILOT_USER_ABORT'),
     'Clicking #stop-btn must send BROWSERPILOT_USER_ABORT',
   );
+});
+
+// 13. Issue #15: Context menu registration, selection click prefill handoff, storage fallback, and graceful degradation
+await check('Issue #15 VM tests (contextMenus registration, selection prefill handoff, storage.local fallback, absent contextMenus)', async () => {
+  const bgSource = readRepoFile('background.js');
+  const sidepanelSource = readRepoFile('sidepanel.js');
+
+  // (a) background.js with contextMenus + storage.session
+  const createdMenus = [];
+  let removeAllCount = 0;
+  let onInstalledFn = null;
+  let onStartupFn = null;
+  let onMenuClickedFn = null;
+  const sidePanelOpenCalls = [];
+  const runtimeMessages = [];
+  const sessionStore = {};
+  const localStore = {};
+  const callOrder = [];
+
+  const mockBgExt = {
+    runtime: {
+      id: 'ext-issue15-id',
+      getURL: (p) => `chrome-extension://ext-issue15-id/${p}`,
+      onInstalled: { addListener: (fn) => (onInstalledFn = fn) },
+      onStartup: { addListener: (fn) => (onStartupFn = fn) },
+      onMessage: { addListener: () => {} },
+      onConnect: { addListener: () => {} },
+      sendMessage: async (msg) => {
+        callOrder.push('runtime.sendMessage');
+        runtimeMessages.push(msg);
+        return { ok: true };
+      },
+    },
+    sidePanel: {
+      setPanelBehavior: async () => {},
+      open: async (opts) => {
+        callOrder.push('sidePanel.open');
+        sidePanelOpenCalls.push(opts);
+      },
+    },
+    contextMenus: {
+      removeAll: async () => {
+        removeAllCount += 1;
+        createdMenus.length = 0;
+      },
+      create: (item) => {
+        createdMenus.push(item);
+      },
+      onClicked: { addListener: (fn) => (onMenuClickedFn = fn) },
+    },
+    storage: {
+      session: {
+        get: async (key) => ({ [key]: sessionStore[key] }),
+        set: async (obj) => {
+          callOrder.push('storage.session.set');
+          Object.assign(sessionStore, obj);
+        },
+        remove: async (key) => {
+          delete sessionStore[key];
+        },
+      },
+      local: {
+        get: async (key) => ({ [key]: localStore[key] }),
+        set: async (obj) => {
+          callOrder.push('storage.local.set');
+          Object.assign(localStore, obj);
+        },
+        remove: async (key) => {
+          delete localStore[key];
+        },
+      },
+    },
+    action: { onClicked: { addListener: () => {} } },
+    windows: {
+      WINDOW_ID_NONE: -1,
+      onFocusChanged: { addListener: () => {} },
+      onRemoved: { addListener: () => {} },
+      get: async (id) => ({ id: id ?? 1, type: 'normal' }),
+    },
+    tabs: {
+      onUpdated: { addListener: () => {}, removeListener: () => {} },
+      onRemoved: { addListener: () => {}, removeListener: () => {} },
+      query: async () => [],
+    },
+    scripting: { executeScript: async () => {} },
+  };
+
+  const bgSandbox = {
+    globalThis: {},
+    chrome: mockBgExt,
+    URL,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Number,
+    Date,
+    Error,
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+  };
+  bgSandbox.globalThis = bgSandbox;
+  vm.runInNewContext(bgSource, bgSandbox, { filename: 'background.js' });
+
+  assert.ok(onInstalledFn && onStartupFn && onMenuClickedFn, 'Expected onInstalled, onStartup, and contextMenus.onClicked listeners');
+
+  // Idempotent registration on onInstalled and onStartup
+  onInstalledFn();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(removeAllCount, 1, 'onInstalled should call contextMenus.removeAll once');
+  assert.equal(createdMenus.length, 2, 'Expected 2 context menu items registered');
+  const selMenu = createdMenus.find((m) => m.contexts?.includes('selection'));
+  const pageMenu = createdMenus.find((m) => m.contexts?.includes('page'));
+  assert.equal(selMenu?.title, 'Ask BrowserPilot about selection');
+  assert.equal(pageMenu?.title, 'Open BrowserPilot');
+
+  onStartupFn();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(removeAllCount, 2, 'onStartup should re-register menus idempotently');
+  assert.equal(createdMenus.length, 2, 'Idempotent re-registration must keep exactly 2 menu items');
+
+  // Clicking "Open BrowserPilot" opens side panel without writing a pending prompt
+  onMenuClickedFn({ menuItemId: pageMenu.id }, { id: 10, windowId: 7 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sidePanelOpenCalls[0]?.windowId, 7, 'Open BrowserPilot should open sidePanel with tab.windowId');
+  assert.equal(sessionStore.browserpilotPendingPrompt, undefined, 'Open BrowserPilot must not set a pending selection prompt');
+  assert.equal(runtimeMessages.length, 0, 'Open BrowserPilot must not send BROWSERPILOT_PREFILL_PROMPT');
+
+  // Clicking "Ask BrowserPilot about selection" opens sidePanel synchronously BEFORE storage write, sanitizes & bounds text
+  callOrder.length = 0;
+  sidePanelOpenCalls.length = 0;
+  const oversizedDirtySelection = '  Hello\u0000\u0007 world  \r\n' + 'x'.repeat(2500);
+  onMenuClickedFn(
+    { menuItemId: selMenu.id, selectionText: oversizedDirtySelection },
+    { id: 11, windowId: 8 },
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(callOrder[0], 'sidePanel.open', 'sidePanel.open must be called synchronously first inside user gesture');
+  assert.equal(sidePanelOpenCalls[0]?.windowId, 8, 'Selection menu should open sidePanel with tab.windowId');
+  const stored = sessionStore.browserpilotPendingPrompt;
+  assert.ok(stored && typeof stored.prompt === 'string', 'Expected browserpilotPendingPrompt stored in storage.session');
+  assert.ok(stored.selection.length <= 2000, `Selection must be bounded to <= 2000 chars, got ${stored.selection.length}`);
+  assert.ok(!/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(stored.selection), 'Control characters must be stripped from selection');
+  assert.ok(stored.prompt.includes('Hello world'), 'Prompt must include sanitized selection text');
+  assert.equal(runtimeMessages.length, 1, 'Expected BROWSERPILOT_PREFILL_PROMPT runtime message');
+  assert.equal(runtimeMessages[0].type, 'BROWSERPILOT_PREFILL_PROMPT');
+  assert.equal(runtimeMessages[0].requestId, stored.requestId);
+
+  // (b) background.js falls back to storage.local when storage.session is unavailable
+  const fallbackLocalStore = {};
+  let fallbackMenuClicked = null;
+  let fallbackInstalled = null;
+  const fallbackMenus = [];
+  const mockFallbackExt = {
+    ...mockBgExt,
+    runtime: {
+      ...mockBgExt.runtime,
+      onInstalled: { addListener: (fn) => (fallbackInstalled = fn) },
+      onStartup: { addListener: () => {} },
+      sendMessage: async () => ({ ok: true }),
+    },
+    contextMenus: {
+      removeAll: async () => { fallbackMenus.length = 0; },
+      create: (item) => fallbackMenus.push(item),
+      onClicked: { addListener: (fn) => (fallbackMenuClicked = fn) },
+    },
+    storage: {
+      local: {
+        get: async (k) => ({ [k]: fallbackLocalStore[k] }),
+        set: async (obj) => Object.assign(fallbackLocalStore, obj),
+        remove: async (k) => { delete fallbackLocalStore[k]; },
+      },
+    },
+  };
+  const fallbackSandbox = { ...bgSandbox, globalThis: {}, chrome: mockFallbackExt };
+  fallbackSandbox.globalThis = fallbackSandbox;
+  vm.runInNewContext(bgSource, fallbackSandbox, { filename: 'background.js' });
+  fallbackInstalled();
+  await new Promise((r) => setTimeout(r, 10));
+  const fbSelMenu = fallbackMenus.find((m) => m.contexts?.includes('selection'));
+  fallbackMenuClicked({ menuItemId: fbSelMenu.id, selectionText: 'Fallback storage test' }, { id: 12, windowId: 9 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(
+    fallbackLocalStore.browserpilotPendingPrompt?.prompt?.includes('Fallback storage test'),
+    'Must fall back to storage.local when storage.session is unavailable',
+  );
+
+  // (c) background.js degrades gracefully when ext.contextMenus is absent
+  let noMenuInstalled = null;
+  const mockNoMenuExt = {
+    ...mockBgExt,
+    runtime: {
+      ...mockBgExt.runtime,
+      onInstalled: { addListener: (fn) => (noMenuInstalled = fn) },
+      onStartup: { addListener: () => {} },
+    },
+    contextMenus: undefined,
+  };
+  const noMenuSandbox = { ...bgSandbox, globalThis: {}, chrome: mockNoMenuExt };
+  noMenuSandbox.globalThis = noMenuSandbox;
+  assert.doesNotThrow(() => {
+    vm.runInNewContext(bgSource, noMenuSandbox, { filename: 'background.js' });
+    noMenuInstalled();
+  }, 'background.js must degrade gracefully when ext.contextMenus is absent');
+
+  // (d) sidepanel.js consumes pending prompt from storage on startup and handles live BROWSERPILOT_PREFILL_PROMPT messages
+  const makeEl = (id) => {
+    const classes = new Set();
+    return {
+      id,
+      value: '',
+      textContent: '',
+      checked: false,
+      disabled: false,
+      focused: false,
+      selectionEnd: 0,
+      classList: {
+        add: (...cs) => cs.forEach((c) => classes.add(c)),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        toggle: (c, force) => {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c);
+            else classes.add(c);
+          } else if (force) {
+            classes.add(c);
+          } else {
+            classes.delete(c);
+          }
+        },
+        contains: (c) => classes.has(c),
+      },
+      addEventListener: () => {},
+      focus() { this.focused = true; },
+      setSelectionRange(_s, e) { this.selectionEnd = e; },
+      querySelector: () => null,
+      appendChild: () => {},
+      scrollIntoView: () => {},
+    };
+  };
+  const spEls = new Map();
+  const getSpEl = (id) => {
+    if (!spEls.has(id)) spEls.set(id, makeEl(id));
+    return spEls.get(id);
+  };
+
+  let spOnMessage = null;
+  const spSessionStore = {
+    browserpilotPendingPrompt: {
+      requestId: 'req-startup-1',
+      prompt: 'Regarding the selected text:\n"Startup selection"\n\n',
+      selection: 'Startup selection',
+    },
+  };
+  const spLocalStore = {};
+
+  const mockSpExt = {
+    runtime: {
+      id: 'ext-issue15-id',
+      sendMessage: async () => ({ ok: false }),
+      onMessage: { addListener: (fn) => (spOnMessage = fn) },
+      connect: () => ({ postMessage: () => {}, disconnect: () => {} }),
+    },
+    storage: {
+      session: {
+        get: async (k) => ({ [k]: spSessionStore[k] }),
+        remove: async (k) => { delete spSessionStore[k]; },
+      },
+      local: {
+        get: async (k) => (typeof k === 'string' ? { [k]: spLocalStore[k] } : {}),
+        set: async (obj) => Object.assign(spLocalStore, obj),
+        remove: async (k) => { delete spLocalStore[k]; },
+      },
+    },
+    tabs: {
+      onActivated: { addListener: () => {} },
+      onUpdated: { addListener: () => {} },
+      query: async () => [],
+    },
+    windows: { WINDOW_ID_NONE: -1, onFocusChanged: { addListener: () => {} } },
+  };
+
+  const spSandbox = {
+    globalThis: {},
+    window: {},
+    chrome: mockSpExt,
+    document: {
+      getElementById: (id) => getSpEl(id),
+      createElement: (tag) => makeEl(tag),
+    },
+    URL,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Number,
+    JSON,
+    Date,
+    AbortController,
+    setTimeout,
+    clearTimeout,
+    console: { log() {}, warn() {}, error() {} },
+  };
+  spSandbox.window = spSandbox;
+  spSandbox.globalThis = spSandbox;
+  spSandbox.window.addEventListener = () => {};
+
+  vm.runInNewContext(sidepanelSource, spSandbox, { filename: 'sidepanel.js' });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const promptInput = getSpEl('prompt-input');
+  assert.ok(promptInput.value.includes('Startup selection'), 'sidepanel.js must prefill #prompt-input from storage.session on startup');
+  assert.equal(promptInput.focused, true, 'sidepanel.js must focus #prompt-input after prefill');
+  assert.equal(spSessionStore.browserpilotPendingPrompt, undefined, 'sidepanel.js must clear pending prompt from storage after consuming');
+
+  // Live runtime message from background script updates already-open panel
+  spOnMessage(
+    {
+      type: 'BROWSERPILOT_PREFILL_PROMPT',
+      requestId: 'req-live-2',
+      prompt: 'Regarding the selected text:\n"Live selection"\n\n',
+    },
+    { id: 'ext-issue15-id' },
+  );
+  assert.ok(promptInput.value.includes('Live selection'), 'Live BROWSERPILOT_PREFILL_PROMPT must update #prompt-input');
+
+  // Spoofed message from a content script (sender.tab present) must be ignored
+  spOnMessage(
+    {
+      type: 'BROWSERPILOT_PREFILL_PROMPT',
+      requestId: 'req-spoof-3',
+      prompt: 'Injected malicious prompt',
+    },
+    { id: 'ext-issue15-id', tab: { id: 99, url: 'https://evil.example/' } },
+  );
+  assert.ok(!promptInput.value.includes('Injected malicious prompt'), 'Content script sender must NOT be allowed to prefill prompt');
 });
 
 const failedCount = results.filter((r) => !r.ok).length;

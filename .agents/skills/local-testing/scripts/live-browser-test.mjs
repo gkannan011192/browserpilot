@@ -48,6 +48,10 @@ const CAPTURE_ISSUE19_ARG = process.argv.find((a) => a.startsWith('--capture-iss
 const CAPTURE_ISSUE19_DIR = CAPTURE_ISSUE19_ARG
   ? CAPTURE_ISSUE19_ARG.slice('--capture-issue19-dir='.length)
   : '';
+const CAPTURE_ISSUE15_ARG = process.argv.find((a) => a.startsWith('--capture-issue15-dir='));
+const CAPTURE_ISSUE15_DIR = CAPTURE_ISSUE15_ARG
+  ? CAPTURE_ISSUE15_ARG.slice('--capture-issue15-dir='.length)
+  : '';
 const CAPTURE_SCREENSHOTS = process.argv.includes('--screenshots');
 const SCREENSHOT_DIR = path.join(ROOT, 'docs', 'screenshots', 'multi-tab');
 
@@ -1822,6 +1826,115 @@ try {
     assert.equal(postRun.hasOverlay, false, 'Operating overlay must be completely removed after run end');
     assert.ok(postRun.scrollY > 0, `Expected page to scroll down, got scrollY=${postRun.scrollY}`);
     assert.equal(postRun.noteValue, 'Verified overlay UX', 'type_text must populate input value');
+  });
+
+  // TEST 10b: Issue #15 global shortcut command registration & context-menu selection prefill handoff
+  await test('Live Chrome: Issue #15 commands._execute_action & pending/live selection prefill populates side panel composer', async () => {
+    const captureIssue15Frame = async (filename) => {
+      if (!CAPTURE_ISSUE15_DIR) return;
+      fs.mkdirSync(CAPTURE_ISSUE15_DIR, { recursive: true });
+      const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, panelSession);
+      fs.writeFileSync(path.join(CAPTURE_ISSUE15_DIR, filename), Buffer.from(data, 'base64'));
+    };
+
+    // Verify _execute_action command is registered in Chrome
+    const cmdInfo = await cdp.eval(
+      swSession,
+      `(async () => {
+        const list = chrome.commands?.getAll ? await chrome.commands.getAll() : [];
+        const manifest = chrome.runtime.getManifest();
+        return {
+          list,
+          suggestedDefault: manifest.commands?._execute_action?.suggested_key?.default || '',
+          suggestedMac: manifest.commands?._execute_action?.suggested_key?.mac || '',
+        };
+      })()`,
+    );
+    const execCmd = Array.isArray(cmdInfo?.list)
+      ? cmdInfo.list.find((c) => c.name === '_execute_action')
+      : null;
+    assert.ok(execCmd, `Expected _execute_action command to be registered, got: ${JSON.stringify(cmdInfo)}`);
+    assert.equal(cmdInfo.suggestedDefault, 'Alt+Shift+B');
+    assert.equal(cmdInfo.suggestedMac, 'Alt+Shift+B');
+
+    // Clear composer and capture initial empty state frame
+    await cdp.eval(
+      panelSession,
+      `(() => {
+        document.getElementById('clear-chat').click();
+        document.getElementById('prompt-input').value = '';
+      })()`,
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    await captureIssue15Frame('frame-01-empty.png');
+
+    // (1) Freshly opened/reloaded panel consumes browserpilotPendingPrompt from chrome.storage.session
+    await cdp.eval(
+      swSession,
+      `(async () => {
+        await chrome.storage.session.set({
+          browserpilotPendingPrompt: {
+            requestId: 'live-e2e-startup-1',
+            selection: 'Quantum computing breakthrough in error correction',
+            prompt: 'Regarding the selected text:\\n"Quantum computing breakthrough in error correction"\\n\\n',
+            createdAt: Date.now(),
+          },
+        });
+      })()`,
+    );
+
+    await cdp.send('Page.reload', {}, panelSession);
+    await waitFor(
+      () =>
+        cdp.eval(
+          panelSession,
+          `document.readyState === 'complete' &&
+           document.getElementById('prompt-input')?.value?.includes('Quantum computing breakthrough in error correction')`,
+        ),
+      { timeoutMs: 12000, label: 'reloaded sidepanel prefilled from chrome.storage.session' },
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    await captureIssue15Frame('frame-02-startup-prefill.png');
+
+    // Confirm pending storage key was cleared after consumption
+    const remainingPending = await cdp.eval(
+      swSession,
+      `(async () => {
+        const res = await chrome.storage.session.get('browserpilotPendingPrompt');
+        return res.browserpilotPendingPrompt ?? null;
+      })()`,
+    );
+    assert.equal(remainingPending, null, 'browserpilotPendingPrompt must be cleared from storage.session after consumption');
+
+    // (2) Already-open panel receives live BROWSERPILOT_PREFILL_PROMPT message and updates composer
+    await cdp.eval(
+      swSession,
+      `(async () => {
+        await chrome.runtime.sendMessage({
+          type: 'BROWSERPILOT_PREFILL_PROMPT',
+          requestId: 'live-e2e-open-2',
+          selection: 'Live selection from right-click context menu',
+          prompt: 'Regarding the selected text:\\n"Live selection from right-click context menu"\\n\\n',
+          createdAt: Date.now(),
+        });
+      })()`,
+    );
+
+    await waitFor(
+      () =>
+        cdp.eval(
+          panelSession,
+          `document.getElementById('prompt-input')?.value?.includes('Live selection from right-click context menu')`,
+        ),
+      { timeoutMs: 10000, label: 'already-open sidepanel prefilled via BROWSERPILOT_PREFILL_PROMPT' },
+    );
+    const activeId = await cdp.eval(panelSession, `document.activeElement?.id || ''`);
+    assert.equal(activeId, 'prompt-input', 'Prefill should focus #prompt-input');
+    await new Promise((r) => setTimeout(r, 100));
+    await captureIssue15Frame('frame-03-live-prefill.png');
+
+    // Clean up composer value
+    await cdp.eval(panelSession, `document.getElementById('prompt-input').value = ''`);
   });
 
   // TEST 11: Multi-tab pinning + closing panel mid-run clears overlays on ALL pinned tabs via port.onDisconnect
