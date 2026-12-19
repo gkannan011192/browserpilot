@@ -233,6 +233,69 @@ textarea {
   flex-direction: column;
   gap: 8px;
 }
+.composer.drag-over {
+  outline: 2px dashed var(--accent);
+  outline-offset: -4px;
+  background: rgba(37, 99, 235, 0.06);
+}
+.attachment-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 11px;
+  min-width: 0;
+}
+.attachment-name {
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+.attachment-meta {
+  font-family: ui-monospace, monospace;
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.attachment-remove {
+  padding: 0 5px;
+  line-height: 1.2;
+  font-size: 14px;
+  font-weight: 600;
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+.attachment-remove:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: var(--border);
+}
+.attachment-notice {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  background: rgba(220, 38, 38, 0.12);
+  border: 1px solid rgba(220, 38, 38, 0.45);
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.attach-btn {
+  padding: 3px 7px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
 
 .composer-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 #step-status {
