@@ -113,13 +113,37 @@
       </section>
 
       <form id="composer" class="composer">
+        <div id="attachment-chip" class="attachment-chip hidden" aria-live="polite">
+          <span id="attachment-name" class="attachment-name"></span>
+          <span id="attachment-meta" class="attachment-meta"></span>
+          <button
+            id="remove-attachment-btn"
+            class="attachment-remove"
+            type="button"
+            aria-label="Remove attachment"
+            title="Remove attachment"
+          >&times;</button>
+        </div>
+        <p id="attachment-notice" class="attachment-notice hidden" role="alert"></p>
         <textarea
           id="prompt-input"
           rows="2"
           aria-label="Instruct the agent on this tab"
           placeholder="Instruct the agent on this tab... (Enter to run, Shift+Enter for newline)"
         ></textarea>
+        <input
+          id="file-input"
+          type="file"
+          accept=".txt,.json,.csv,text/plain,application/json,text/csv"
+          class="hidden"
+        />
         <div class="composer-row">
+          <button
+            id="attach-file-btn"
+            class="btn-ghost attach-btn"
+            type="button"
+            title="Attach .txt, .json, or .csv file (or drag &amp; drop)"
+          >Attach</button>
           <span id="step-status" class="muted" aria-live="polite">Autonomous mode</span>
           <div class="mode-toggles">
             <label
